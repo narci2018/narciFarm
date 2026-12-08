@@ -1,0 +1,423 @@
+/* narciFarm Stitch UI Shell (Additive Layer)
+ * - Enforces SVG icons in place of emoji strings injected by app.js
+ * - Provides collapsible nav rail / fleet sidebar, fleet filter & bulk selection
+ * - Segmented sub-tabs for dense workspaces (batch / devtools / ops)
+ * - Global Command Palette (Ctrl+K / Cmd+K)
+ * - Standalone Pop-out Mirror & Electron IPC integration
+ */
+(function () {
+  'use strict';
+
+  const SVG = {
+    moon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>',
+    sun: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
+    warn: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+    edit: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>',
+    popout: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>',
+  };
+
+  const WORKSPACE_META = {
+    overview: ['设备总览', '实时快照监控、单机投屏与设备预约管理'],
+    broadcast: ['群控广播', 'MASTER 主控同步分发与快捷文本按键群发'],
+    batch: ['批量与托管', '批量 APK/文件分发、快捷运维、Device Owner MDM 与弱网模拟'],
+    captures: ['截图库', '服务端 captures 目录历史截屏归档'],
+    scenario: ['场景编排', '多步骤自动化流程编排、变量注入、图像模板与运行控制'],
+    schedule: ['定时调度', '支持 interval / daily / cron 表达式的周期性任务调度'],
+    reports: ['测试报告', '自动化执行报告归档与 JSON / HTML / JUnit XML 导出'],
+    console: ['ADB 控制台', '单设备交互式 ADB Shell 命令行'],
+    apps: ['应用管理', '已安装第三方应用检索、启动、强停与卸载'],
+    devtools: ['开发工具', '控件树拾取器、OCR 识别、步骤插件、性能采样与文件管理'],
+    monitor: ['健康监控', '设备电量/温度/存储/内存巡检与企微/钉钉/飞书告警通知'],
+    ops: ['运营矩阵', '账号库、内容库、错峰分发、互动情感分析、竞品采集与 A/B 测试'],
+    stats: ['使用统计', '设备利用率排行、用户使用时长、CSV 导出与打印报表'],
+    team: ['团队与节点', '用户权限、分布式 Agent 节点与设备分区隔离'],
+    logs: ['实时日志', 'WebSocket 实时聚合服务事件流与诊断输出'],
+  };
+
+  // 1) Replace emojis injected dynamically by app.js with crisp SVGs
+  function syncThemeIcon() {
+    const btn = document.getElementById('btn-theme');
+    if (!btn) return;
+    const isLight = document.documentElement.dataset.theme === 'light';
+    const want = isLight ? 'sun' : 'moon';
+    if (btn.dataset.svgTheme === want && btn.querySelector('svg') && btn.childNodes.length === 1) {
+      return;
+    }
+    btn.dataset.svgTheme = want;
+    btn.innerHTML = isLight ? SVG.sun : SVG.moon;
+  }
+
+  function installSvgObservers() {
+    syncThemeIcon();
+    const themeObs = new MutationObserver(() => syncThemeIcon());
+    themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+
+    const btnTheme = document.getElementById('btn-theme');
+    if (btnTheme) {
+      new MutationObserver(() => syncThemeIcon())
+        .observe(btnTheme, { childList: true, characterData: true });
+    }
+
+    const confirmIcon = document.getElementById('confirm-icon');
+    if (confirmIcon) {
+      const syncWarn = () => {
+        if (confirmIcon.querySelector('svg') && confirmIcon.childNodes.length === 1) return;
+        confirmIcon.innerHTML = SVG.warn;
+      };
+      syncWarn();
+      new MutationObserver(syncWarn).observe(confirmIcon, { childList: true, characterData: true });
+    }
+
+    const devList = document.getElementById('device-list');
+    if (devList) {
+      const upgradeList = () => {
+        devList.querySelectorAll('li button').forEach((b) => {
+          if (!b.querySelector('svg')) {
+            b.innerHTML = SVG.edit;
+            b.classList.add('icon-only');
+          }
+        });
+        updateSelectedBadge();
+        applyFleetFilter();
+      };
+      new MutationObserver(upgradeList).observe(devList, { childList: true });
+      devList.addEventListener('change', updateSelectedBadge);
+    }
+
+    const devGrid = document.getElementById('device-grid');
+    if (devGrid) {
+      const upgradeGrid = () => {
+        devGrid.querySelectorAll('.device-card').forEach((card) => {
+          const serial = card.dataset.serial;
+          const meta = card.querySelector('.meta');
+          if (!meta || !serial || meta.querySelector('.btn-popout-card')) return;
+          const btn = document.createElement('button');
+          btn.className = 'btn small icon-only btn-popout-card';
+          btn.title = '独立窗口投屏';
+          btn.innerHTML = SVG.popout;
+          btn.onclick = (e) => {
+            e.stopPropagation();
+            openDetachedMirror(serial);
+          };
+          meta.appendChild(btn);
+        });
+      };
+      new MutationObserver(upgradeGrid).observe(devGrid, { childList: true });
+    }
+  }
+
+  function updateSelectedBadge() {
+    const pill = document.getElementById('fleet-selected-count');
+    if (!pill) return;
+    const count = document.querySelectorAll('#device-list .device-cb:checked').length;
+    pill.textContent = `${count} 已选`;
+  }
+
+  function applyFleetFilter() {
+    const inp = document.getElementById('fleet-search');
+    const q = (inp ? inp.value : '').trim().toLowerCase();
+    document.querySelectorAll('#device-list li').forEach((li) => {
+      const text = li.textContent.toLowerCase();
+      li.style.display = !q || text.includes(q) ? '' : 'none';
+    });
+  }
+
+  // 2) Workspace Header & Rail / Fleet Controls
+  function bindShellControls() {
+    const rail = document.getElementById('nav-rail');
+    const fleet = document.getElementById('fleet-sidebar');
+    const btnRail = document.getElementById('btn-toggle-rail');
+    const btnFleet = document.getElementById('btn-toggle-fleet');
+
+    if (btnRail && rail) {
+      if (localStorage.getItem('narciFarm.railCollapsed') === '1') rail.classList.add('collapsed');
+      btnRail.onclick = () => {
+        rail.classList.toggle('collapsed');
+        try { localStorage.setItem('narciFarm.railCollapsed', rail.classList.contains('collapsed') ? '1' : '0'); } catch (e) {}
+      };
+    }
+    if (btnFleet && fleet) {
+      if (localStorage.getItem('narciFarm.fleetCollapsed') === '1') fleet.classList.add('collapsed');
+      btnFleet.onclick = () => {
+        fleet.classList.toggle('collapsed');
+        try { localStorage.setItem('narciFarm.fleetCollapsed', fleet.classList.contains('collapsed') ? '1' : '0'); } catch (e) {}
+      };
+    }
+
+    const search = document.getElementById('fleet-search');
+    if (search) search.addEventListener('input', applyFleetFilter);
+
+    const selOnline = document.getElementById('fleet-sel-online');
+    if (selOnline) {
+      selOnline.onclick = () => {
+        document.querySelectorAll('#device-list li').forEach((li) => {
+          const dot = li.querySelector('.dstate.device');
+          const cb = li.querySelector('.device-cb');
+          if (dot && cb && !cb.checked) {
+            cb.checked = true;
+            cb.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        });
+        updateSelectedBadge();
+      };
+    }
+
+    const selClear = document.getElementById('fleet-sel-clear');
+    if (selClear) {
+      selClear.onclick = () => {
+        document.querySelectorAll('#device-list .device-cb:checked').forEach((cb) => {
+          cb.checked = false;
+          cb.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        updateSelectedBadge();
+      };
+    }
+
+    // Update workspace title when switching tabs
+    document.querySelectorAll('.tab[data-tab]').forEach((tab) => {
+      tab.addEventListener('click', () => updateWorkspaceHeader(tab.dataset.tab));
+    });
+  }
+
+  function updateWorkspaceHeader(tabName) {
+    const meta = WORKSPACE_META[tabName];
+    if (!meta) return;
+    const t = document.getElementById('ws-active-title');
+    const s = document.getElementById('ws-active-sub');
+    if (t) t.textContent = meta[0];
+    if (s) s.textContent = meta[1];
+  }
+
+  // 3) Segmented Sub-Tabs inside dense workspaces
+  function bindSubTabs() {
+    document.querySelectorAll('.sub-tabs[data-subnav]').forEach((bar) => {
+      const pane = bar.closest('.tabpane');
+      if (!pane) return;
+      bar.querySelectorAll('.sub-tab-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = btn.dataset.subtarget;
+          bar.querySelectorAll('.sub-tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+          pane.querySelectorAll('.pane-card[data-subtab]').forEach((card) => {
+            const show = target === 'all' || card.dataset.subtab === target;
+            card.classList.toggle('hidden', !show);
+          });
+        });
+      });
+    });
+  }
+
+  // 4) Standalone / Electron Pop-out Mirror
+  function openDetachedMirror(serial) {
+    if (!serial) return;
+    const qEl = document.getElementById('mm-quality');
+    const quality = (qEl && qEl.value) || 'medium';
+    if (window.narciDesktop && typeof window.narciDesktop.openMirrorWindow === 'function') {
+      window.narciDesktop.openMirrorWindow(serial, quality);
+      return;
+    }
+    const url = `/static/mirror-popout.html?serial=${encodeURIComponent(serial)}&quality=${encodeURIComponent(quality)}`;
+    window.open(url, `narci_mirror_${serial}`, 'width=430,height=840,resizable=yes');
+  }
+
+  function bindPopoutButton() {
+    const btn = document.getElementById('mm-popout');
+    if (!btn) return;
+    btn.onclick = () => {
+      const title = (document.getElementById('mm-title') || {}).textContent || '';
+      const serial = title.replace(/^投屏\s*/, '').trim();
+      if (serial) openDetachedMirror(serial);
+    };
+  }
+
+  // 5) Command Palette (Ctrl+K)
+  function bindCommandPalette() {
+    const modal = document.getElementById('cmd-palette');
+    const input = document.getElementById('cmd-input');
+    const list = document.getElementById('cmd-list');
+    const trigger = document.getElementById('btn-cmd-palette');
+    if (!modal || !input || !list) return;
+
+    let items = [];
+    let selectedIdx = 0;
+
+    function buildCommands() {
+      const cmds = [];
+      document.querySelectorAll('.tab[data-tab]').forEach((tab) => {
+        if (tab.classList.contains('hidden')) return;
+        const label = (tab.querySelector('.nav-label') || tab).textContent.trim();
+        cmds.push({
+          title: label,
+          kind: '工作区',
+          search: `${label} ${tab.dataset.tab}`.toLowerCase(),
+          run: () => tab.click(),
+        });
+      });
+      document.querySelectorAll('#device-list li').forEach((li) => {
+        const cb = li.querySelector('.device-cb');
+        const model = (li.querySelector('.dmodel') || {}).textContent || '';
+        if (!cb) return;
+        const serial = cb.value;
+        cmds.push({
+          title: `投屏设备 ${serial}${model ? ' · ' + model : ''}`,
+          kind: '设备',
+          search: `${serial} ${model} mirror`.toLowerCase(),
+          run: () => {
+            if (typeof window.openMirror === 'function') window.openMirror(serial);
+            else openDetachedMirror(serial);
+          },
+        });
+      });
+      cmds.push(
+        { title: '刷新设备列表', kind: '动作', search: 'refresh devices 刷新', run: () => document.getElementById('btn-refresh')?.click() },
+        { title: '扫描局域网 ADB', kind: '动作', search: 'scan lan 扫描', run: () => document.getElementById('btn-scan')?.click() },
+        { title: '切换深色 / 浅色主题', kind: '动作', search: 'theme dark light 主题', run: () => document.getElementById('btn-theme')?.click() }
+      );
+      return cmds;
+    }
+
+    function render() {
+      const q = input.value.trim().toLowerCase();
+      const all = buildCommands();
+      items = q ? all.filter((c) => c.search.includes(q)) : all.slice(0, 12);
+      if (selectedIdx >= items.length) selectedIdx = Math.max(0, items.length - 1);
+      list.innerHTML = '';
+      if (!items.length) {
+        list.innerHTML = '<li class="cmd-item"><span class="hint">无匹配结果</span></li>';
+        return;
+      }
+      items.forEach((c, idx) => {
+        const li = document.createElement('li');
+        li.className = 'cmd-item' + (idx === selectedIdx ? ' selected' : '');
+        li.innerHTML = `<span class="cmd-item-title"></span><span class="cmd-item-kind"></span>`;
+        li.querySelector('.cmd-item-title').textContent = c.title;
+        li.querySelector('.cmd-item-kind').textContent = c.kind;
+        li.onclick = () => { close(); c.run(); };
+        list.appendChild(li);
+      });
+    }
+
+    function open() {
+      modal.classList.remove('hidden');
+      input.value = '';
+      selectedIdx = 0;
+      render();
+      setTimeout(() => input.focus(), 10);
+    }
+
+    function close() {
+      modal.classList.add('hidden');
+    }
+
+    if (trigger) trigger.onclick = open;
+    modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
+    input.addEventListener('input', () => { selectedIdx = 0; render(); });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { close(); return; }
+      if (e.key === 'ArrowDown') { e.preventDefault(); selectedIdx = Math.min(items.length - 1, selectedIdx + 1); render(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); selectedIdx = Math.max(0, selectedIdx - 1); render(); }
+      else if (e.key === 'Enter' && items[selectedIdx]) { e.preventDefault(); const fn = items[selectedIdx].run; close(); fn(); }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (modal.classList.contains('hidden')) open(); else close();
+      }
+    });
+  }
+
+  // 6) Electron Desktop Shell Integration
+  function initDesktopBridge() {
+    const desk = window.narciDesktop;
+    if (!desk) return;
+    document.body.classList.add('is-electron');
+    const bar = document.getElementById('desktop-titlebar');
+    const barTemplateHtml = bar ? bar.outerHTML : '';
+    const bind = (id, fn) => { const el = document.getElementById(id); if (el && fn) el.onclick = fn; };
+
+    function bindTitlebarControls() {
+      const curBar = document.getElementById('desktop-titlebar');
+      if (!curBar) return;
+      curBar.classList.remove('hidden');
+
+      const urlSpan = document.getElementById('dt-server-url');
+      if (urlSpan && typeof desk.getServerUrl === 'function') {
+        desk.getServerUrl().then((u) => { if (u) urlSpan.textContent = u.replace(/^https?:\/\//, ''); }).catch(() => {});
+      }
+
+      if (typeof desk.getAppInfo === 'function') {
+        desk.getAppInfo().then((info) => {
+          if (info && info.isClientOnly) {
+            const nameEl = curBar.querySelector('.dt-brand > span:first-of-type');
+            const badgeEl = curBar.querySelector('.dt-badge');
+            if (nameEl) nameEl.textContent = 'narciFarm Client';
+            if (badgeEl) badgeEl.textContent = 'CLIENT';
+            const capBtn = document.getElementById('dt-open-captures');
+            const repBtn = document.getElementById('dt-open-reports');
+            if (capBtn) capBtn.classList.add('hidden');
+            if (repBtn) repBtn.classList.add('hidden');
+          }
+        }).catch(() => {});
+      }
+
+      bind('dt-min-btn', () => desk.minimize());
+      bind('dt-max-btn', () => desk.maximize());
+      bind('dt-close-btn', () => desk.close());
+      bind('dt-switch-server', () => desk.openLauncher());
+      bind('dt-open-web', () => {
+        if (typeof desk.getServerUrl === 'function' && typeof desk.openExternal === 'function') {
+          desk.getServerUrl().then((u) => { if (u) desk.openExternal(u); }).catch(() => {});
+        }
+      });
+      bind('dt-open-captures', () => desk.openFolder('captures'));
+      bind('dt-open-reports', () => desk.openFolder('reports'));
+
+      const pinBtn = document.getElementById('dt-pin-btn');
+      if (pinBtn && typeof desk.toggleAlwaysOnTop === 'function') {
+        pinBtn.onclick = async () => {
+          const pinned = await desk.toggleAlwaysOnTop();
+          pinBtn.classList.toggle('pinned', !!pinned);
+        };
+      }
+    }
+
+    function enhanceShutdownPage() {
+      const page = document.body.querySelector('.shutdown-page');
+      if (!page) return;
+      if (!document.getElementById('desktop-titlebar') && barTemplateHtml) {
+        document.body.insertAdjacentHTML('afterbegin', barTemplateHtml);
+        bindTitlebarControls();
+      }
+      const iconEl = page.querySelector('.shutdown-icon');
+      if (iconEl && !iconEl.querySelector('svg')) {
+        iconEl.innerHTML = '<svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>';
+      }
+      if (!page.querySelector('.shutdown-actions')) {
+        const actions = document.createElement('div');
+        actions.className = 'shutdown-actions';
+        actions.innerHTML =
+          '<button type="button" class="btn" id="shutdown-open-launcher">返回启动台</button>' +
+          '<button type="button" class="btn danger" id="shutdown-close-win">关闭窗口</button>';
+        page.appendChild(actions);
+        bind('shutdown-open-launcher', () => desk.openLauncher());
+        bind('shutdown-close-win', () => desk.close());
+      }
+    }
+
+    bindTitlebarControls();
+    enhanceShutdownPage();
+    if (typeof MutationObserver !== 'undefined') {
+      const shutdownObs = new MutationObserver(() => enhanceShutdownPage());
+      shutdownObs.observe(document.body, { childList: true });
+    }
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    installSvgObservers();
+    bindShellControls();
+    bindSubTabs();
+    bindPopoutButton();
+    bindCommandPalette();
+    initDesktopBridge();
+  });
+})();

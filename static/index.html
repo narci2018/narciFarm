@@ -3,104 +3,355 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>narciFarm - 设备农场管理</title>
+<title>narciFarm — 设备农场控制中心</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/static/css/app.css">
+<link rel="stylesheet" href="/static/css/design-tokens.css?v=060">
+<link rel="stylesheet" href="/static/css/app.css?v=060">
 </head>
 <body>
-<!-- 登录页 -->
-<div id="login-view" class="login-view hidden">
-  <div class="login-card">
-    <div class="login-logo">🐾 narciFarm</div>
-    <div class="login-sub">设备农场管理平台</div>
-    <input id="login-user" placeholder="用户名" autocomplete="username">
-    <input id="login-pass" type="password" placeholder="密码" autocomplete="current-password">
-    <button id="login-btn" class="btn primary" style="width:100%">登录</button>
-    <div id="login-err" class="hint" style="color:var(--bad);min-height:18px"></div>
-    <div class="hint">首次使用默认账号 admin / admin</div>
+
+<!-- Electron 桌面端无边框标题栏（仅在 Electron 环境激活） -->
+<div id="desktop-titlebar" class="desktop-titlebar hidden">
+  <div class="dt-brand">
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color:var(--accent)">
+      <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+      <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+      <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+      <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+    </svg>
+    <span>narciFarm Desktop</span>
+    <span class="dt-badge">ELECTRON</span>
+  </div>
+  <button id="dt-switch-server" class="dt-server-pill dt-nodrag" title="切换中心服务或返回连接台">
+    <span class="stat-dot on"></span>
+    <span id="dt-server-url">127.0.0.1:8555</span>
+  </button>
+  <div class="spacer"></div>
+  <button id="dt-open-web" class="btn small ghost dt-nodrag" title="在系统默认浏览器打开 WebUI">浏览器打开</button>
+  <button id="dt-open-captures" class="btn small ghost dt-nodrag" title="打开截图目录">截图目录</button>
+  <button id="dt-open-reports" class="btn small ghost dt-nodrag" title="打开报告目录">报告目录</button>
+  <div class="dt-win-controls dt-nodrag">
+    <button id="dt-pin-btn" class="dt-win-btn" title="窗口置顶">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+    </button>
+    <button id="dt-min-btn" class="dt-win-btn" title="最小化">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12h14"/></svg>
+    </button>
+    <button id="dt-max-btn" class="dt-win-btn" title="最大化/还原">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+    </button>
+    <button id="dt-close-btn" class="dt-win-btn close" title="关闭">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+    </button>
   </div>
 </div>
 
-<header class="topbar hidden" id="main-header">
-  <div class="brand">🐾 narciFarm</div>
-  <div class="topstats">
-    <span id="st-adb" class="stat-dot"></span><span class="stat-label">adb</span>
-    <span id="st-jar" class="stat-dot"></span><span class="stat-label">server</span>
-    <span id="st-online" class="stat-num">0</span><span class="stat-label">在线设备</span>
-    <span id="st-version" class="stat-dot" style="color: var(--dim); margin-left: 12px;">v</span>
+<!-- 非对称分屏登录页 -->
+<div id="login-view" class="login-view hidden">
+  <div class="login-split">
+    <section class="login-hero">
+      <div class="login-hero-top">
+        <span class="brand-mark">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+            <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+            <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+            <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+          </svg>
+        </span>
+        <span class="login-hero-brand">narciFarm Control Plane</span>
+      </div>
+
+      <div class="login-hero-center">
+        <h1 class="login-hero-title">物理安卓设备集群的<br>精密遥测与编排控制台</h1>
+        <p class="login-hero-desc">面向真机回归测试、跨设备群控广播、视觉与控件树自动化、MDM 设备托管及分布式 Agent 节点的统一控制面。</p>
+
+        <div class="login-schematic" aria-hidden="true">
+          <svg viewBox="0 0 420 156" width="100%" height="156" fill="none">
+            <rect x="8" y="14" width="78" height="128" rx="9" stroke="rgba(148,163,184,0.28)" stroke-width="1.4" fill="rgba(17,22,28,0.9)"/>
+            <rect x="14" y="24" width="66" height="102" rx="4" fill="#0B0E11" stroke="rgba(148,163,184,0.16)"/>
+            <circle cx="47" cy="134" r="2.5" fill="#18A999"/>
+            <line x1="22" y1="42" x2="68" y2="42" stroke="#18A999" stroke-width="1.6"/>
+            <line x1="22" y1="56" x2="56" y2="56" stroke="rgba(148,163,184,0.3)" stroke-width="1.4"/>
+            <rect x="22" y="72" width="50" height="36" rx="4" stroke="rgba(24,169,153,0.45)" fill="rgba(24,169,153,0.08)"/>
+
+            <rect x="114" y="14" width="78" height="128" rx="9" stroke="rgba(148,163,184,0.28)" stroke-width="1.4" fill="rgba(17,22,28,0.9)"/>
+            <rect x="120" y="24" width="66" height="102" rx="4" fill="#0B0E11" stroke="rgba(148,163,184,0.16)"/>
+            <circle cx="153" cy="134" r="2.5" fill="#22C55E"/>
+            <line x1="128" y1="42" x2="174" y2="42" stroke="rgba(148,163,184,0.35)" stroke-width="1.6"/>
+            <rect x="128" y="56" width="50" height="52" rx="4" stroke="rgba(148,163,184,0.22)"/>
+
+            <rect x="220" y="14" width="78" height="128" rx="9" stroke="rgba(148,163,184,0.28)" stroke-width="1.4" fill="rgba(17,22,28,0.9)"/>
+            <rect x="226" y="24" width="66" height="102" rx="4" fill="#0B0E11" stroke="rgba(148,163,184,0.16)"/>
+            <circle cx="259" cy="134" r="2.5" fill="#22C55E"/>
+            <polyline points="234,96 248,74 260,84 278,54" stroke="#18A999" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+
+            <rect x="326" y="14" width="86" height="128" rx="9" stroke="rgba(24,169,153,0.45)" stroke-width="1.4" fill="rgba(24,169,153,0.06)"/>
+            <line x1="340" y1="36" x2="398" y2="36" stroke="#18A999" stroke-width="1.6"/>
+            <line x1="340" y1="54" x2="386" y2="54" stroke="rgba(148,163,184,0.35)" stroke-width="1.4"/>
+            <line x1="340" y1="70" x2="392" y2="70" stroke="rgba(148,163,184,0.35)" stroke-width="1.4"/>
+            <rect x="340" y="90" width="58" height="34" rx="5" fill="#11161C" stroke="rgba(148,163,184,0.2)"/>
+            <circle cx="352" cy="107" r="3" fill="#18A999"/>
+            <line x1="362" y1="107" x2="388" y2="107" stroke="rgba(241,245,249,0.5)" stroke-width="1.5"/>
+
+            <line x1="86" y1="78" x2="114" y2="78" stroke="rgba(24,169,153,0.5)" stroke-dasharray="3 3"/>
+            <line x1="192" y1="78" x2="220" y2="78" stroke="rgba(24,169,153,0.5)" stroke-dasharray="3 3"/>
+            <line x1="298" y1="78" x2="326" y2="78" stroke="rgba(24,169,153,0.5)" stroke-dasharray="3 3"/>
+          </svg>
+        </div>
+      </div>
+
+      <div class="login-caps">
+        <span class="cap-chip"><span class="cap-chip-dot"></span>WebCodecs H.264</span>
+        <span class="cap-chip"><span class="cap-chip-dot"></span>MASTER Group Sync</span>
+        <span class="cap-chip"><span class="cap-chip-dot"></span>UI Inspector &amp; OCR</span>
+        <span class="cap-chip"><span class="cap-chip-dot"></span>Device Owner MDM</span>
+      </div>
+    </section>
+
+    <section class="login-form-pane">
+      <div class="login-card">
+        <div class="login-logo">
+          <span class="brand-mark">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+              <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+            </svg>
+          </span>
+          <span>登录 narciFarm</span>
+        </div>
+        <div class="login-sub">输入控制台凭据以管理设备集群</div>
+        <div>
+          <label class="field-label" for="login-user">用户名</label>
+          <input id="login-user" placeholder="admin" autocomplete="username">
+        </div>
+        <div>
+          <label class="field-label" for="login-pass">密码</label>
+          <input id="login-pass" type="password" placeholder="输入密码" autocomplete="current-password">
+        </div>
+        <button id="login-btn" class="btn primary" style="width:100%;min-height:38px">进入控制台</button>
+        <div id="login-err" class="hint" style="color:var(--bad);min-height:18px"></div>
+        <div class="hint">首次部署默认管理员凭据: <span class="mono">admin / admin</span></div>
+      </div>
+    </section>
   </div>
-  <div class="topuser"><span id="user-badge" class="hint"></span><button id="btn-logout" class="btn small">退出</button></div>
+</div>
+
+<!-- 顶部遥测栏 -->
+<header class="topbar hidden" id="main-header">
+  <div class="brand-wrap">
+    <button id="btn-toggle-rail" class="btn icon-only ghost" title="折叠/展开导航栏">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg>
+    </button>
+    <button id="btn-toggle-fleet" class="btn icon-only ghost" title="折叠/展开设备列表">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></svg>
+    </button>
+    <div class="brand">
+      <span class="brand-mark">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+        </svg>
+      </span>
+      <span>narciFarm</span>
+    </div>
+  </div>
+
+  <div class="topstats">
+    <span id="st-adb" class="stat-dot"></span><span class="stat-label">ADB</span>
+    <span class="stat-pill-sep"></span>
+    <span id="st-jar" class="stat-dot"></span><span class="stat-label">Server</span>
+    <span class="stat-pill-sep"></span>
+    <span id="st-online" class="stat-num">0</span><span class="stat-label">在线设备</span>
+    <span id="st-version">v</span>
+  </div>
+
+  <button id="btn-cmd-palette" class="cmd-trigger" title="快速跳转页面或搜索设备 (Ctrl+K)">
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+    <span>快速命令</span>
+    <span class="kbd-hint">Ctrl+K</span>
+  </button>
+
+  <div class="topuser">
+    <div class="user-chip">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+      <span id="user-badge"></span>
+    </div>
+    <button id="btn-logout" class="btn small">退出</button>
+  </div>
+
   <div class="topactions">
-    <button id="btn-refresh" class="btn">刷新设备</button>
-    <button id="btn-scan" class="btn">扫描局域网</button>
+    <button id="btn-refresh" class="btn">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+      <span>刷新设备</span>
+    </button>
+    <button id="btn-scan" class="btn">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+      <span>扫描局域网</span>
+    </button>
     <label id="an-consent-wrap" class="chk consent hidden"
            title="同意后会上报页面操作与回放（输入内容、日志文本已遮罩，设备画面不录制），用于改进体验">
       <input type="checkbox" id="an-consent"> 使用分析
     </label>
-    <button id="btn-theme" class="btn" title="切换为浅色主题">🌙</button>
+    <button id="btn-theme" class="btn icon-only" title="切换深浅主题">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+    </button>
     <button id="btn-shutdown" class="btn danger">关闭服务</button>
   </div>
 </header>
 
+<!-- 三栏控制台主体 -->
 <div class="layout hidden" id="main-layout">
-  <aside class="sidebar">
-    <div class="side-title">设备（勾选 = 选中目标）</div>
+
+  <!-- 1. 左侧分类工作区导航栏 -->
+  <nav class="nav-rail" id="nav-rail" aria-label="工作区导航">
+    <div class="nav-group">
+      <div class="nav-group-title">监控与群控</div>
+      <div class="tabs">
+        <button class="tab active" data-tab="overview">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+          <span class="nav-label">设备总览</span>
+        </button>
+        <button class="tab" data-tab="broadcast">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
+          <span class="nav-label">群控广播</span>
+        </button>
+        <button class="tab" data-tab="batch">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
+          <span class="nav-label">批量与托管</span>
+        </button>
+        <button class="tab" data-tab="captures">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+          <span class="nav-label">截图库</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">自动化工程</div>
+      <div class="tabs">
+        <button class="tab" data-tab="scenario">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3v12"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+          <span class="nav-label">场景编排</span>
+        </button>
+        <button class="tab" data-tab="schedule">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
+          <span class="nav-label">定时调度</span>
+        </button>
+        <button class="tab" data-tab="reports">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+          <span class="nav-label">测试报告</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">设备研发</div>
+      <div class="tabs">
+        <button class="tab" data-tab="console">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          <span class="nav-label">ADB 控制台</span>
+        </button>
+        <button class="tab" data-tab="apps">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+          <span class="nav-label">应用管理</span>
+        </button>
+        <button class="tab" data-tab="devtools">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+          <span class="nav-label">开发工具</span>
+        </button>
+        <button class="tab" data-tab="monitor">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span class="nav-label">健康监控</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">矩阵与平台</div>
+      <div class="tabs">
+        <button class="tab" data-tab="ops">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          <span class="nav-label">运营矩阵</span>
+        </button>
+        <button class="tab" data-tab="stats">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+          <span class="nav-label">使用统计</span>
+        </button>
+        <button class="tab hidden" data-tab="team" id="tab-team-btn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span class="nav-label">团队与节点</span>
+        </button>
+        <button class="tab" data-tab="logs">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+          <span class="nav-label">实时日志</span>
+        </button>
+      </div>
+    </div>
+  </nav>
+
+  <!-- 2. 设备集群侧边抽屉 -->
+  <aside class="sidebar" id="fleet-sidebar">
+    <div class="fleet-header">
+      <div class="side-title">目标设备集群</div>
+      <span id="fleet-selected-count" class="fleet-count-pill">0 已选</span>
+    </div>
+    <div class="fleet-tools">
+      <input id="fleet-search" placeholder="筛选序列号 / 型号...">
+      <button id="fleet-sel-online" class="btn small" title="勾选全部在线设备">全选</button>
+      <button id="fleet-sel-clear" class="btn small" title="清空勾选">清空</button>
+    </div>
     <ul id="device-list" class="device-list"></ul>
-    <div class="side-title">分组</div>
+
+    <div class="side-title" style="margin-top:8px">设备分组</div>
     <div class="group-add">
-      <input id="group-name" placeholder="新分组名">
+      <input id="group-name" placeholder="新分组名称">
       <button id="btn-add-group" class="btn small">添加</button>
     </div>
     <ul id="group-list" class="group-list"></ul>
     <div class="group-ops">
       <select id="assign-group"></select>
-      <button id="btn-assign" class="btn small">选中设备加入分组</button>
+      <button id="btn-assign" class="btn small">加入分组</button>
     </div>
   </aside>
 
+  <!-- 3. 主工作区画布 -->
   <main class="content">
-    <nav class="tabs">
-      <button class="tab active" data-tab="overview">设备总览</button>
-      <button class="tab" data-tab="broadcast">群控广播</button>
-      <button class="tab" data-tab="batch">批量操作</button>
-      <button class="tab" data-tab="scenario">场景编排</button>
-      <button class="tab" data-tab="schedule">定时调度</button>
-      <button class="tab" data-tab="console">ADB 控制台</button>
-      <button class="tab" data-tab="apps">应用管理</button>
-      <button class="tab" data-tab="devtools">开发工具</button>
-      <button class="tab hidden" data-tab="team" id="tab-team-btn">团队</button>
-      <button class="tab" data-tab="stats">统计</button>
-      <button class="tab" data-tab="reports">报告</button>
-      <button class="tab" data-tab="monitor">监控</button>
-      <button class="tab" data-tab="ops">运营</button>
-      <button class="tab" data-tab="captures">截图库</button>
-      <button class="tab" data-tab="logs">日志</button>
-    </nav>
+    <div class="workspace-head">
+      <div>
+        <h2 class="workspace-title" id="ws-active-title">设备总览</h2>
+        <div class="workspace-sub" id="ws-active-sub">实时快照监控、单机投屏与设备预约管理</div>
+      </div>
+    </div>
 
     <section id="tab-overview" class="tabpane active">
       <div class="toolbar">
-        <label><input type="checkbox" id="ov-autorefresh" checked> 快照自动刷新</label>
-        <span class="hint">点击快照打开投屏窗口；投屏内可将操作广播到左侧勾选设备</span>
+        <label class="chk"><input type="checkbox" id="ov-autorefresh" checked> 快照自动刷新</label>
+        <span class="hint">点击设备画面打开实时投屏窗口；投屏内支持群控广播与动作录制</span>
+        <span class="spacer"></span>
         <button id="bk-refresh" class="btn small">刷新预约</button>
       </div>
       <div id="device-grid" class="device-grid"></div>
-      <div id="booking-list" class="result-box" style="margin-top:10px"></div>
+      <div id="booking-list" class="result-box" style="margin-top:14px"></div>
     </section>
 
     <section id="tab-broadcast" class="tabpane">
       <div class="pane-card">
-        <h3>群控广播（QtScrcpy MASTER 模式）</h3>
-        <p class="hint">选择主控设备打开投屏，投屏窗口内勾选「广播到选中设备」，
-          你的点击 / 滑动 / 按键 / 文本将同步执行到左侧勾选的所有设备。坐标按各设备分辨率自动换算。</p>
+        <h3>群控广播（MASTER 模式）</h3>
+        <p class="hint">选择主控设备打开投屏，在投屏窗口内勾选「广播到选中设备」，点击 / 滑动 / 按键 / 文本操作将同步分发到左侧勾选的所有设备，坐标按各设备分辨率自动换算。</p>
         <div class="form-row">
           <label>主控设备</label>
           <select id="bc-master"></select>
-          <button id="bc-open" class="btn primary">打开投屏窗口</button>
+          <button id="bc-open" class="btn primary">打开主控投屏</button>
         </div>
         <h4>快捷群发</h4>
         <div class="form-row">
           <label>文本</label>
-          <input id="bc-text" placeholder="输入要群发的文本">
+          <input id="bc-text" placeholder="输入要群发的文本" style="min-width:260px">
           <button id="bc-send-text" class="btn">群发文本</button>
         </div>
         <div class="form-row">
@@ -115,14 +366,22 @@
         </div>
         <div class="form-row">
           <label>停留唤醒</label>
-          <button id="bc-stayon" class="btn">对选中设备开启 stay awake</button>
+          <button id="bc-stayon" class="btn">对选中设备开启 Stay Awake</button>
         </div>
         <div id="bc-result" class="result-box"></div>
       </div>
     </section>
 
     <section id="tab-batch" class="tabpane">
-      <div class="pane-card">
+      <div class="sub-tabs" data-subnav="batch">
+        <button class="sub-tab-btn active" data-subtarget="all">全部模块</button>
+        <button class="sub-tab-btn" data-subtarget="deploy">应用与文件分发</button>
+        <button class="sub-tab-btn" data-subtarget="quick">快捷运维</button>
+        <button class="sub-tab-btn" data-subtarget="mdm">设备托管 MDM</button>
+        <button class="sub-tab-btn" data-subtarget="net">弱网模拟</button>
+      </div>
+
+      <div class="pane-card" data-subtab="deploy">
         <h3>批量安装 APK</h3>
         <div class="form-row">
           <input type="file" id="batch-apk" accept=".apk">
@@ -130,33 +389,33 @@
         </div>
         <div id="batch-install-result" class="result-box"></div>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="deploy">
         <h3>批量推送文件</h3>
         <div class="form-row">
           <input type="file" id="batch-file">
-          <input id="batch-remote" placeholder="远端路径，如 /sdcard/Download/">
+          <input id="batch-remote" placeholder="远端路径，如 /sdcard/Download/" style="min-width:240px">
           <button id="batch-push" class="btn primary">推送到选中设备</button>
         </div>
         <div id="batch-push-result" class="result-box"></div>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="deploy">
         <h3>Shell 群发</h3>
         <div class="form-row">
-          <input id="batch-shell-cmd" placeholder="shell 命令，如 getprop ro.product.model">
+          <input id="batch-shell-cmd" placeholder="shell 命令，如 getprop ro.product.model" style="flex:1">
           <button id="batch-shell" class="btn primary">在选中设备执行</button>
         </div>
         <div id="batch-shell-result" class="result-box"></div>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="quick">
         <h3>批量截图</h3>
         <div class="form-row">
           <button id="batch-shot" class="btn primary">选中设备全部截图</button>
           <span class="hint">保存到服务端 captures 目录，可在「截图库」查看</span>
         </div>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="quick">
         <h3>设备快捷操作</h3>
-        <div class="hint">对选中设备执行运维动作。<b>重启</b>会断开 adb 连接直至设备重新上线；<b>找机</b>会唤醒并拉满亮度，便于在机架上定位。</div>
+        <div class="hint">对选中设备执行运维动作。重启会断开 ADB 连接直至设备重新上线；找机会唤醒并拉满亮度，便于在机架上定位。</div>
         <div class="form-row" id="batch-actions">
           <button class="btn small" data-act="locate">找机（亮屏）</button>
           <button class="btn small" data-act="lock">锁屏</button>
@@ -174,10 +433,9 @@
         </div>
         <div id="batch-action-result" class="result-box"></div>
       </div>
-      <div class="pane-card">
-        <h3>设备托管（Device Owner）</h3>
-        <div class="hint">让设备进入受管状态：可锁定为单应用 Kiosk、禁止恢复出厂、远程锁屏/擦除、限制相机与截屏。
-          需先在设备上安装 DPC 应用，再用本面板设为 Device Owner。</div>
+      <div class="pane-card" data-subtab="mdm">
+        <h3>设备托管（Device Owner / MDM）</h3>
+        <div class="hint">让设备进入受管状态：支持单应用 Kiosk、禁止恢复出厂、远程锁屏/擦除、限制相机与截屏。需先安装 DPC 应用并设为 Device Owner。</div>
         <div class="form-row">
           <button id="do-status" class="btn small primary">读取托管状态</button>
           <span class="spacer"></span>
@@ -186,16 +444,16 @@
         <div id="do-detail" class="hint">点「读取托管状态」查看</div>
         <h4>设为 Device Owner</h4>
         <div class="form-row">
-          <input id="do-component" placeholder="com.example.dpc/.MyDeviceAdminReceiver" style="width:360px">
+          <input id="do-component" placeholder="io.narcifarm.dpc/.NarciDeviceAdminReceiver" style="width:360px">
           <button id="do-provision" class="btn small">设置</button>
           <button id="do-deprovision" class="btn small">移除</button>
         </div>
-        <h4>网络配置（Wi-Fi / VPN / 证书）</h4>
-        <div class="hint">Device Owner 可免用户确认地配置 Wi-Fi；VPN 为「始终开启」模式；证书需先推送证书文件。</div>
+        <h4>网络配置（Wi-Fi / VPN / CA 证书）</h4>
+        <div class="hint">Device Owner 可免用户确认配置 Wi-Fi；VPN 为始终开启模式；证书需先推送证书文件。</div>
         <div class="form-row">
           <input id="wifi-ssid" placeholder="Wi-Fi 名称" style="width:150px">
           <input id="wifi-pass" placeholder="密码(开放网络留空)" style="width:150px">
-          <label class="hint"><input type="checkbox" id="wifi-hidden"> 隐藏</label>
+          <label class="chk"><input type="checkbox" id="wifi-hidden"> 隐藏</label>
           <button id="wifi-set" class="btn small">下发 Wi-Fi</button>
         </div>
         <div class="form-row">
@@ -225,14 +483,14 @@
         </div>
         <div id="do-result" class="result-box"></div>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="net">
         <h3>弱网模拟</h3>
-        <div class="hint">把选中设备的全局 HTTP 代理指向本机节流代理，模拟窄带/高延迟/丢包。只影响经过代理的流量，随时可关闭。</div>
+        <div class="hint">把选中设备的全局 HTTP 代理指向本机节流代理，模拟窄带 / 高延迟 / 丢包（免 root，随时可关闭）。</div>
         <div class="form-row">
           <label>带宽 kbps</label><input id="nl-rate" type="number" value="500" min="1" class="num" style="width:90px">
           <label>延迟 ms</label><input id="nl-latency" type="number" value="0" min="0" class="num" style="width:80px">
           <label>丢包 %</label><input id="nl-loss" type="number" value="0" min="0" max="95" class="num" style="width:70px">
-          <label class="hint">代理IP(留空自动探测)</label><input id="nl-host" placeholder="自动" style="width:120px">
+          <label>代理IP</label><input id="nl-host" placeholder="自动探测" style="width:120px">
         </div>
         <div class="form-row">
           <button id="nl-start" class="btn small primary">开启弱网</button>
@@ -250,11 +508,11 @@
           <h3>场景列表</h3>
           <ul id="sc-list" class="plain-list"></ul>
           <div class="form-row">
-            <input id="sc-new-name" placeholder="新场景名">
+            <input id="sc-new-name" placeholder="新场景名" style="flex:1">
             <button id="sc-new" class="btn small">新建</button>
           </div>
-          <h4 style="margin:10px 0 4px">图像模板</h4>
-          <ul id="tpl-list" class="plain-list" style="max-height:140px"></ul>
+          <h4>图像模板</h4>
+          <ul id="tpl-list" class="plain-list" style="max-height:150px;overflow:auto"></ul>
           <div class="form-row">
             <label class="btn small filelabel">上传模板<input type="file" id="tpl-upload" accept="image/*" hidden></label>
           </div>
@@ -264,8 +522,8 @@
           <div class="form-row">
             <label>名称</label><input id="sc-name">
             <label>整场景重复</label><input id="sc-repeat" type="number" min="1" value="1" class="num">
-            <label class="hint"><input type="checkbox" id="sc-collect-metrics"> 采集性能指标</label>
-            <label class="hint">采样间隔s</label><input id="sc-metrics-interval" type="number" min="0.5" value="2" class="num" style="width:60px">
+            <label class="chk"><input type="checkbox" id="sc-collect-metrics"> 采集性能指标</label>
+            <label>采样间隔s</label><input id="sc-metrics-interval" type="number" min="0.5" value="2" class="num" style="width:65px">
           </div>
           <table class="steps-table"><tbody id="sc-steps"></tbody></table>
           <div class="form-row">
@@ -310,7 +568,7 @@
           </div>
           <div class="form-row">
             <button id="sc-save" class="btn primary">保存场景</button>
-            <input id="sc-vars" placeholder="运行变量(每行 key=value, 步骤中用 {{key}} 引用)" style="width:220px">
+            <input id="sc-vars" placeholder="运行变量(key=value, 步骤用 {{key}})" style="width:230px">
             <button id="sc-run" class="btn primary">在选中设备运行</button>
             <span class="spacer"></span>
             <button id="sc-abort" class="btn danger">中止选中运行</button>
@@ -333,7 +591,11 @@
         </div>
         <div class="form-row">
           <label>类型</label>
-          <select id="sd-kind"><option value="interval">间隔（秒，跑完再等 N 秒）</option><option value="daily">每天 HH:MM</option><option value="cron">cron 表达式(分 时 日 月 周)</option></select>
+          <select id="sd-kind">
+            <option value="interval">间隔（秒，跑完再等 N 秒）</option>
+            <option value="daily">每天 HH:MM</option>
+            <option value="cron">cron 表达式(分 时 日 月 周)</option>
+          </select>
           <label>值</label><input id="sd-value" placeholder="3600 或 09:30 或 */5 * * * *">
           <span class="hint" id="sd-hint">间隔秒 / 每天 HH:MM / cron 分 时 日 月 周</span>
           <label class="chk"><input type="checkbox" id="sd-enabled" checked> 启用</label>
@@ -361,7 +623,15 @@
     </section>
 
     <section id="tab-ops" class="tabpane">
-      <div class="pane-card">
+      <div class="sub-tabs" data-subnav="ops">
+        <button class="sub-tab-btn active" data-subtarget="all">全部模块</button>
+        <button class="sub-tab-btn" data-subtarget="accounts">账号与内容</button>
+        <button class="sub-tab-btn" data-subtarget="dist">分发与分析</button>
+        <button class="sub-tab-btn" data-subtarget="engage">互动与情感</button>
+        <button class="sub-tab-btn" data-subtarget="lab">采集 / AB / 接力</button>
+      </div>
+
+      <div class="pane-card" data-subtab="accounts">
         <h3>账号管理</h3>
         <div class="form-row">
           <input id="ac-platform" placeholder="平台(抖音/快手/小红书/微信/B站)">
@@ -377,7 +647,7 @@
         </div>
         <table class="data-table" id="ac-table"><thead><tr><th>ID</th><th>平台</th><th>名称</th><th>用户名</th><th>绑定设备</th><th>状态</th><th>操作</th></tr></thead><tbody></tbody></table>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="accounts">
         <h3>内容库</h3>
         <div class="form-row">
           <input id="ct-title" placeholder="标题" style="width:200px">
@@ -388,7 +658,7 @@
         </div>
         <table class="data-table" id="ct-table"><thead><tr><th>ID</th><th>标题</th><th>类型</th><th>状态</th><th>操作</th></tr></thead><tbody></tbody></table>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="dist">
         <h3>分发任务</h3>
         <div class="form-row">
           <select id="dt-content"></select>
@@ -406,16 +676,16 @@
           <button class="btn small" id="dt-batch-now" title="选中账号后立即发布">立即发布</button>
         </div>
         <div class="form-row" style="margin-top:4px">
-          <label class="hint"><input type="checkbox" id="dt-batch-all" checked> 全选账号</label>
+          <label class="chk"><input type="checkbox" id="dt-batch-all" checked> 全选账号</label>
           <span class="hint" id="dt-batch-selected"></span>
         </div>
         <table class="data-table" id="dt-table"><thead><tr><th>ID</th><th>内容</th><th>账号</th><th>计划时间</th><th>状态</th><th>重试</th><th>操作</th></tr></thead><tbody></tbody></table>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="dist">
         <h3>账号数据看板</h3>
         <table class="data-table" id="mt-table"><thead><tr><th>账号</th><th>平台</th><th>粉丝</th><th>关注</th><th>点赞</th><th>评论</th><th>播放</th><th>手动录入</th></tr></thead><tbody></tbody></table>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="accounts">
         <h3>设备标签 / 反向转发</h3>
         <div class="form-row">
           <select id="tg-device"></select>
@@ -428,7 +698,7 @@
         </div>
         <div id="tg-list" class="hint"></div>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="dist">
         <h3>分发分析</h3>
         <div class="form-row">
           <select id="da-days">
@@ -441,16 +711,16 @@
         <div id="da-summary" class="hint" style="margin:8px 0"></div>
         <div class="form-row" style="gap:16px;flex-wrap:wrap">
           <div style="flex:1;min-width:280px">
-            <h4 style="margin:4px 0">平台分布</h4>
+            <h4>平台分布</h4>
             <table class="data-table" id="da-platform-table"><thead><tr><th>平台</th><th>总数</th><th>成功</th><th>成功率</th></tr></thead><tbody></tbody></table>
           </div>
           <div style="flex:1;min-width:280px">
-            <h4 style="margin:4px 0">时段分布</h4>
+            <h4>时段分布</h4>
             <canvas id="da-hour-chart" width="320" height="120" style="width:100%;max-width:400px"></canvas>
           </div>
         </div>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="engage">
         <h3>互动管理 <span class="hint" id="ia-unread-badge"></span></h3>
         <div class="form-row">
           <select id="ia-account"><option value="0">全部账号</option></select>
@@ -461,7 +731,7 @@
         </div>
         <table class="data-table" id="ia-table"><thead><tr><th>时间</th><th>账号</th><th>类型</th><th>内容</th><th>状态</th><th>操作</th></tr></thead><tbody></tbody></table>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="engage">
         <h3>自动回复规则</h3>
         <div class="form-row">
           <input id="rr-name" placeholder="规则名称" style="width:120px">
@@ -473,7 +743,7 @@
         </div>
         <table class="data-table" id="rr-table"><thead><tr><th>名称</th><th>匹配</th><th>关键词</th><th>回复</th><th>优先级</th><th>状态</th><th>操作</th></tr></thead><tbody></tbody></table>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="accounts">
         <h3>内容模板</h3>
         <div class="form-row">
           <input id="tpl-name" placeholder="模板名称" style="width:140px">
@@ -485,7 +755,7 @@
         </div>
         <div class="form-row">
           <textarea id="tpl-text" rows="2" placeholder="正文模板(支持 {{变量}})" style="flex:1"></textarea>
-          <input id="tpl-vars" placeholder='变量JSON 如 {"标签":"#美食"}' style="width:220px">
+          <input id="tpl-vars" placeholder='变量JSON 如 {"标签":"#测试"}' style="width:220px">
           <button class="btn small primary" id="tpl-add">添加模板</button>
         </div>
         <div class="form-row" style="margin-top:4px">
@@ -497,12 +767,12 @@
         </div>
         <table class="data-table" id="tpl-table"><thead><tr><th>ID</th><th>名称</th><th>平台</th><th>标题模板</th><th>操作</th></tr></thead><tbody></tbody></table>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="dist">
         <h3>发布场景模板</h3>
-        <p class="hint">预置的 App 内发布流程，可直接创建为场景用于调度执行。每个模板包含完整的操作步骤序列（含风控检测和发布验证）。</p>
+        <p class="hint">预置的 App 内发布流程，可直接创建为场景用于调度执行。每个模板包含完整操作步骤序列（含风控检测与发布验证）。</p>
         <table class="data-table" id="pt-table"><thead><tr><th>名称</th><th>平台</th><th>步骤数</th><th>变量</th><th>操作</th></tr></thead><tbody></tbody></table>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="lab">
         <h3>风控状态</h3>
         <div class="form-row">
           <button class="btn small primary" id="risk-refresh">刷新</button>
@@ -510,7 +780,7 @@
         </div>
         <table class="data-table" id="risk-table"><thead><tr><th>设备</th><th>状态</th><th>原因</th><th>持续时间</th><th>操作</th></tr></thead><tbody></tbody></table>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="lab">
         <h3>竞品采集</h3>
         <div class="form-row">
           <input id="cs-name" placeholder="采集源名称" style="width:140px">
@@ -521,7 +791,7 @@
           <button class="btn small" id="cs-collect-all">全部采集</button>
         </div>
         <table class="data-table" id="cs-table"><thead><tr><th>名称</th><th>平台</th><th>类型</th><th>已采集</th><th>上次采集</th><th>状态</th><th>操作</th></tr></thead><tbody></tbody></table>
-        <h4 style="margin-top:10px">采集内容</h4>
+        <h4>采集内容</h4>
         <div class="form-row">
           <select id="cc-source"><option value="0">全部来源</option></select>
           <select id="cc-status"><option value="">全部状态</option><option value="new">新</option><option value="reviewed">已审阅</option><option value="promoted">已转用</option></select>
@@ -529,7 +799,7 @@
         </div>
         <table class="data-table" id="cc-table"><thead><tr><th>标题</th><th>来源</th><th>平台</th><th>作者</th><th>状态</th><th>操作</th></tr></thead><tbody></tbody></table>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="lab">
         <h3>A/B 测试</h3>
         <div class="form-row">
           <input id="abt-name" placeholder="测试名称" style="width:200px">
@@ -538,7 +808,7 @@
         <table class="data-table" id="abt-table"><thead><tr><th>名称</th><th>状态</th><th>变体数</th><th>创建时间</th><th>操作</th></tr></thead><tbody></tbody></table>
         <div id="abt-detail" style="margin-top:10px"></div>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="engage">
         <h3>情感分析 <span class="hint" id="sa-summary-badge"></span></h3>
         <div class="form-row">
           <button class="btn small primary" id="sa-analyze">批量分析</button>
@@ -548,22 +818,22 @@
         <div id="sa-summary" class="hint" style="margin:8px 0"></div>
         <table class="data-table" id="sa-table"><thead><tr><th>时间</th><th>账号</th><th>内容</th><th>情感</th><th>分数</th><th>操作</th></tr></thead><tbody></tbody></table>
       </div>
-      <div class="pane-card">
+      <div class="pane-card" data-subtab="lab">
         <h3>多机协作流水线</h3>
         <div class="form-row">
           <input id="rf-name" placeholder="流水线名称" style="width:160px">
           <input id="rf-desc" placeholder="描述" style="flex:1">
           <button class="btn small primary" id="rf-add">创建</button>
         </div>
-        <div class="hint" style="margin:4px 0">在场景编辑器中编排步骤，指定设备执行顺序，系统自动通过 relay 步骤在设备间接力执行。</div>
+        <div class="hint" style="margin:4px 0">按设备顺序自动通过 relay 步骤在设备间接力执行自动化流水线。</div>
         <table class="data-table" id="rf-table"><thead><tr><th>名称</th><th>描述</th><th>设备数</th><th>状态</th><th>操作</th></tr></thead><tbody></tbody></table>
       </div>
     </section>
 
     <section id="tab-monitor" class="tabpane">
       <div class="pane-card">
-        <div class="form-row"><h3 style="margin:0">设备健康</h3><button class="btn small" id="mon-refresh">刷新</button></div>
-        <div id="mon-devices" class="hint">加载中…</div>
+        <div class="form-row"><h3 style="margin:0">设备健康</h3><span class="spacer"></span><button class="btn small" id="mon-refresh">刷新</button></div>
+        <div id="mon-devices" class="hint">加载中...</div>
         <h4>告警规则</h4>
         <div class="form-row">
           <input id="ar-name" placeholder="规则名">
@@ -594,7 +864,7 @@
     <section id="tab-reports" class="tabpane">
       <div class="pane-card">
         <h3>测试报告</h3>
-        <div class="hint">场景运行结束后自动生成报告，可导出 JSON / HTML / JUnit XML 用于 CI 归档。</div>
+        <div class="hint">场景运行结束后自动生成报告，支持导出 JSON / HTML / JUnit XML 用于 CI 归档。</div>
         <div class="form-row">
           <input id="rp-filter" placeholder="按场景名过滤" style="width:220px">
           <button id="rp-refresh" class="btn small">刷新</button>
@@ -637,8 +907,8 @@
         <table class="data-table" id="team-users"><thead><tr><th>ID</th><th>用户名</th><th>角色</th><th>操作</th></tr></thead><tbody></tbody></table>
       </div>
       <div class="pane-card">
-        <h3>Agent 管理(分布式)</h3>
-        <div class="hint">各 PC 运行 <code>py -3 agent.py --center http://本机IP:8555</code> 接入; 远程设备自动出现在设备列表(标注来源)。</div>
+        <h3>Agent 管理（分布式节点）</h3>
+        <div class="hint">各主机运行 <code class="mono">py -3 agent.py --center http://本机IP:8555</code> 接入；远程设备自动出现在集群列表。</div>
         <table class="data-table" id="team-agents"><thead><tr><th>Agent</th><th>名称</th><th>地址</th><th>设备数</th><th>状态</th><th>操作</th></tr></thead><tbody></tbody></table>
       </div>
       <div class="pane-card">
@@ -653,13 +923,21 @@
     </section>
 
     <section id="tab-devtools" class="tabpane">
-      <div class="pane-card">
+      <div class="sub-tabs" data-subnav="devtools">
+        <button class="sub-tab-btn active" data-subtarget="all">全部工具</button>
+        <button class="sub-tab-btn" data-subtarget="inspector">控件树与定位</button>
+        <button class="sub-tab-btn" data-subtarget="vision">OCR 与插件</button>
+        <button class="sub-tab-btn" data-subtarget="perf">性能与启动耗时</button>
+        <button class="sub-tab-btn" data-subtarget="files">Logcat 与文件</button>
+      </div>
+
+      <div class="pane-card" data-subtab="inspector">
         <div class="form-row">
-          <label>设备</label><select id="dt-device"></select>
+          <label>目标设备</label><select id="dt-device"></select>
           <span class="hint" id="dt-serial-hint"></span>
         </div>
-        <h4>ADB 集成</h4>
-        <div class="hint">设备已接入本地 adb 服务器, Android Studio / adb 命令行可直接使用(序列号见下)。</div>
+        <h4>ADB 命令行集成</h4>
+        <div class="hint">设备已接入本地 ADB 服务，Android Studio / 命令行可直接使用。</div>
         <div class="form-row">
           <span class="dserial" id="dt-serial" style="font-size:13px"></span>
           <button class="btn small" data-cmd="shell">复制 shell 命令</button>
@@ -667,8 +945,11 @@
           <button class="btn small" data-cmd="logcat">复制 logcat 命令</button>
           <button class="btn small" data-cmd="forward">复制 forward 命令</button>
         </div>
-        <h4>控件树 / 元素定位</h4>
-        <div class="hint">按文本、资源 ID、content-desc、类名、包名或 XPath 定位控件，用于场景步骤与手动排查。</div>
+      </div>
+
+      <div class="pane-card" data-subtab="inspector">
+        <h3>控件树 / 多维元素定位</h3>
+        <div class="hint">按文本、资源 ID、content-desc、类名、包名或 XPath 定位控件，一键插入自动化步骤。</div>
         <div class="form-row">
           <select id="dt-el-kind">
             <option value="text">text 文本</option>
@@ -679,14 +960,14 @@
             <option value="xpath">xpath 表达式</option>
           </select>
           <input id="dt-el-value" placeholder="匹配值" style="flex:1">
-          <label class="hint"><input type="checkbox" id="dt-el-contains"> 模糊</label>
+          <label class="chk"><input type="checkbox" id="dt-el-contains"> 模糊</label>
           <button class="btn small" id="dt-el-find">查找</button>
           <button class="btn small" id="dt-el-tree">刷新控件树</button>
         </div>
         <div class="form-row">
           <span class="hint" id="dt-el-count"></span>
           <span class="spacer"></span>
-          <label class="hint"><input type="checkbox" id="dt-tree-expand" checked> 展开</label>
+          <label class="chk"><input type="checkbox" id="dt-tree-expand" checked> 展开节点</label>
           <span class="hint" id="dt-el-hint"></span>
         </div>
         <div class="split" style="align-items:flex-start">
@@ -695,7 +976,7 @@
             <div id="dt-tree" class="tree-view hint">点击「刷新控件树」或「查找」</div>
           </div>
           <div class="pane-card grow">
-            <h4>选中节点</h4>
+            <h4>选中节点属性</h4>
             <div id="dt-node-detail" class="hint">在左侧树中点选一个节点</div>
             <div class="form-row">
               <button id="dt-node-tap" class="btn small">插入 tap_el 步骤</button>
@@ -708,15 +989,18 @@
           <thead><tr><th>文本</th><th>资源ID</th><th>类名</th><th>中心</th><th>可点</th><th>操作</th></tr></thead>
           <tbody></tbody>
         </table>
-        <h4>步骤插件</h4>
-        <div class="hint">插件是放在插件目录下的 Python 文件，用 register(reg) 注册自定义步骤类型。插件只在内置类型不匹配时生效，不会覆盖原有行为。</div>
+      </div>
+
+      <div class="pane-card" data-subtab="vision">
+        <h3>步骤插件</h3>
+        <div class="hint">插件是放在插件目录下的 Python 文件，通过 register(reg) 注册自定义步骤类型（不覆盖内置步骤）。</div>
         <div class="form-row">
           <span class="hint" id="pg-dir"></span>
           <button class="btn small" id="pg-refresh">刷新</button>
         </div>
-        <div id="pg-list" class="hint">加载中…</div>
+        <div id="pg-list" class="hint">加载中...</div>
         <h4>OCR 坐标识别</h4>
-        <div class="hint">返回带边界框与置信度的识别结果，可用于 ocr_tap 点击与区域核对。</div>
+        <div class="hint">返回带边界框与置信度的识别结果，用于 ocr_tap 点击与区域核对。</div>
         <div class="form-row">
           <input id="dt-ocr-target" placeholder="过滤文字(可选)" style="width:180px">
           <button class="btn small" id="dt-ocr-run">识别屏幕</button>
@@ -726,17 +1010,23 @@
           <thead><tr><th>文字</th><th>边界框</th><th>中心</th><th>置信度</th><th>操作</th></tr></thead>
           <tbody></tbody>
         </table>
-        <h4>启动耗时测量</h4>
+      </div>
+
+      <div class="pane-card" data-subtab="perf">
+        <h3>启动耗时测量与性能指标</h3>
         <div class="form-row">
-          <input id="dt-package" placeholder="包名, 如 com.android.settings">
+          <input id="dt-package" placeholder="包名, 如 com.android.settings" style="min-width:240px">
           <button class="btn small" id="dt-startup-cold">冷启动</button>
           <button class="btn small" id="dt-startup-warm">热启动</button>
           <span class="hint" id="dt-startup-result"></span>
         </div>
-        <h4>性能监控</h4>
-        <div id="dt-metrics" class="hint">加载中…</div>
+        <h4>实时性能采样</h4>
+        <div id="dt-metrics" class="hint">加载中...</div>
         <div class="perf-grid" id="dt-perf"></div>
-        <h4>logcat</h4>
+      </div>
+
+      <div class="pane-card" data-subtab="files">
+        <h3>Logcat 日志</h3>
         <div class="form-row">
           <select id="dt-log-level"><option value="V">Verbose</option><option value="D">Debug</option><option value="I" selected>Info</option><option value="W">Warn</option><option value="E">Error</option></select>
           <input id="dt-log-filter" placeholder="关键字过滤">
@@ -744,7 +1034,7 @@
           <label class="chk"><input type="checkbox" id="dt-log-live"> 实时(3s)</label>
         </div>
         <pre id="dt-logcat" class="console-out" style="height:240px"></pre>
-        <h4>文件管理</h4>
+        <h4>设备文件管理</h4>
         <div class="form-row">
           <input id="dt-path" value="/sdcard" style="flex:1">
           <button class="btn small" id="dt-file-refresh">列出</button>
@@ -759,7 +1049,7 @@
       <div class="pane-card">
         <div class="form-row">
           <label>设备</label><select id="am-device"></select>
-          <input id="am-search" placeholder="搜索包名">
+          <input id="am-search" placeholder="搜索包名" style="min-width:220px">
           <button id="am-reload" class="btn primary">加载应用列表</button>
         </div>
         <table class="data-table" id="am-table">
@@ -770,45 +1060,67 @@
     </section>
 
     <section id="tab-captures" class="tabpane">
-      <div class="toolbar"><button id="cp-reload" class="btn">刷新</button></div>
+      <div class="toolbar"><button id="cp-reload" class="btn">刷新截图库</button></div>
       <div id="capture-grid" class="capture-grid"></div>
     </section>
 
     <section id="tab-logs" class="tabpane">
-      <div class="toolbar"><label><input type="checkbox" id="log-autoscroll" checked> 自动滚动</label></div>
+      <div class="toolbar"><label class="chk"><input type="checkbox" id="log-autoscroll" checked> 自动滚动</label></div>
       <pre id="log-view" class="console-out"></pre>
     </section>
   </main>
 </div>
 
-<!-- 投屏窗口（可拖拽/可缩放） -->
+<!-- 投屏窗口（可拖拽 / 可缩放 / 可弹出独立窗口） -->
 <div id="mirror-modal" class="mirror-move hidden">
   <div class="mirror-bar">
     <span id="mm-title">投屏</span>
-    <span id="mm-mode" class="hint">连接中…</span>
+    <span id="mm-mode" class="hint">连接中...</span>
     <select id="mm-quality" title="投屏画质(重开投屏生效)" style="width:auto">
       <option value="high">高画质</option>
       <option value="medium" selected>均衡</option>
       <option value="low">流畅</option>
     </select>
-    <span id="mm-fps" class="hint"></span>
+    <span id="mm-fps" class="hint mono"></span>
     <label class="chk"><input type="checkbox" id="mm-broadcast"> 广播到选中设备</label>
-      <label class="chk" title="远程设备直连所属Agent, 失败自动回退中心中继"><input type="checkbox" id="mm-direct" checked> 直连</label>
+    <label class="chk" title="远程设备直连所属Agent, 失败自动回退中心中继"><input type="checkbox" id="mm-direct" checked> 直连</label>
     <label class="chk"><input type="checkbox" id="mm-record"> 录制动作</label>
     <div class="spacer"></div>
-    <input id="mm-text" placeholder="输入文本→发送 / 剪贴板">
+    <input id="mm-text" placeholder="输入文本 → 发送 / 剪贴板">
     <button id="mm-send-text" class="btn small">输入</button>
     <button id="mm-paste" class="btn small" title="文本含中文时自动走剪贴板粘贴路径">粘贴</button>
     <button id="mm-clipboard" class="btn small">存剪贴板</button>
-    <button id="mm-crop-tpl" class="btn small" title="在画面上框选区域存为图像模板">▣ 框选模板</button>
-    <button id="mm-add-assert" class="btn small" title="向场景插入文本断言步骤">✔ 断言</button>
-    <button id="mm-add-shot" class="btn small" title="向场景插入截图步骤">📷 截图</button>
-    <button id="mm-record-video" class="btn small">⏺ 录像</button>
+    <button id="mm-crop-tpl" class="btn small" title="在画面上框选区域存为图像模板">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg>
+      <span>框选模板</span>
+    </button>
+    <button id="mm-add-assert" class="btn small" title="向场景插入文本断言步骤">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="20 6 9 17 4 12"/></svg>
+      <span>断言</span>
+    </button>
+    <button id="mm-add-shot" class="btn small" title="向场景插入截图步骤">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>
+      <span>插截图</span>
+    </button>
+    <button id="mm-record-video" class="btn small">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>
+      <span>录像</span>
+    </button>
     <button id="mm-shot" class="btn small">截图</button>
+    <button id="mm-popout" class="btn small" title="在独立窗口打开此设备投屏">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+      <span>独立窗口</span>
+    </button>
     <div class="win-ctrl">
-      <button id="mm-min" class="win-btn" title="最小化">—</button>
-      <button id="mm-max" class="win-btn" title="最大化/还原">▢</button>
-      <button id="mm-close" class="win-btn close" title="关闭">✕</button>
+      <button id="mm-min" class="win-btn" title="最小化">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12h14"/></svg>
+      </button>
+      <button id="mm-max" class="win-btn" title="最大化/还原">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+      </button>
+      <button id="mm-close" class="win-btn close" title="关闭">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
     </div>
   </div>
   <div class="mirror-subbar">
@@ -824,26 +1136,26 @@
     <button class="btn small" data-key="volume_down">音量-</button>
     <span id="mm-inject-status" class="hint">就绪</span>
     <span id="mm-record-ind" class="hint"></span>
-    <span class="hint">手机熄屏时首次操作会自动发唤醒键（橙色提示）；锁屏需在手机上手动解锁</span>
+    <span class="hint">熄屏首次操作自动唤醒；锁屏需在手机端手动解锁</span>
   </div>
   <div class="mirror-stage"><canvas id="mm-canvas" width="360" height="800"></canvas></div>
   <div id="mm-resize-handle" class="mirror-resize-handle" title="拖动缩放窗口"></div>
   <div id="mm-loading" class="mm-loading">
     <div class="spinner"></div>
-    <div id="mm-loading-text">正在连接投屏…</div>
-    <div class="hint">首次连接需向设备推送服务，约数秒；若异常慢请查「日志」页的"投屏启动耗时"分解</div>
+    <div id="mm-loading-text">正在连接投屏...</div>
+    <div class="hint">首次连接需向设备推送服务；若异常慢请查「实时日志」页的投屏启动耗时分解</div>
     <button id="mm-loading-cancel" class="btn small danger">取消</button>
   </div>
 </div>
 
+<!-- 最小化投屏悬浮胶囊 -->
 <div id="mm-minimized-pill" class="hidden">
   <span id="mm-pill-title" class="dserial">投屏</span>
-  <span id="mm-pill-fps" class="hint"></span>
-  <button id="mm-pill-restore" class="btn small">还原</button>
+  <span id="mm-pill-fps" class="hint mono"></span>
+  <button id="mm-pill-restore" class="btn small primary">还原</button>
 </div>
 
-</div>
-
+<!-- 输入对话框 -->
 <div id="prompt-modal" class="confirm-modal hidden">
   <div class="confirm-panel">
     <div class="confirm-title" id="prompt-title">输入</div>
@@ -854,14 +1166,14 @@
       <button class="btn primary" id="prompt-ok">确定</button>
     </div>
   </div>
+</div>
 
-
-<div id="toasts" class="toasts"></div>
-
-<!-- 自定义确认对话框(替代原生 confirm) -->
+<!-- 自定义确认对话框 -->
 <div id="confirm-modal" class="confirm-modal hidden">
   <div class="confirm-panel">
-    <div class="confirm-icon" id="confirm-icon">⚠️</div>
+    <div class="confirm-icon" id="confirm-icon">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+    </div>
     <div class="confirm-title" id="confirm-title">确认操作</div>
     <div class="confirm-msg" id="confirm-msg"></div>
     <div class="confirm-actions">
@@ -870,14 +1182,31 @@
     </div>
   </div>
 </div>
-<!-- posthog-js 以 ES module 引入（无构建步骤）：importmap 把裸导入名指到本地 SDK 副本 -->
+
+<!-- 全局命令面板 (Ctrl+K) -->
+<div id="cmd-palette" class="confirm-modal hidden">
+  <div class="confirm-panel cmd-panel">
+    <div class="cmd-input-wrap">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color:var(--accent)"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      <input id="cmd-input" placeholder="搜索工作区、设备序列号或快速动作...">
+      <span class="kbd-hint">ESC</span>
+    </div>
+    <ul id="cmd-list" class="cmd-list"></ul>
+  </div>
+</div>
+
+<!-- 全局 Toast 容器 -->
+<div id="toasts" class="toasts"></div>
+
+<!-- posthog-js 以 ES module 引入（无构建步骤） -->
 <script type="importmap">
-{"imports": {"posthog-js": "/static/vendor/posthog-js/module.full.no-external.js?v=053"}}
+{"imports": {"posthog-js": "/static/vendor/posthog-js/module.full.no-external.js?v=060"}}
 </script>
-<script src="/static/js/api.js?v=053"></script>
-<script type="module" src="/static/js/analytics.js?v=053"></script>
-<script src="/static/js/mirror.js?v=053"></script>
-<script src="/static/js/scenario.js?v=053"></script>
-<script src="/static/js/app.js?v=053"></script>
+<script src="/static/js/api.js?v=060"></script>
+<script type="module" src="/static/js/analytics.js?v=060"></script>
+<script src="/static/js/mirror.js?v=060"></script>
+<script src="/static/js/scenario.js?v=060"></script>
+<script src="/static/js/app.js?v=060"></script>
+<script src="/static/js/ui-shell.js?v=060"></script>
 </body>
 </html>

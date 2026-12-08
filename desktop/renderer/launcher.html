@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>narciFarm Desktop</title>
+<link rel="stylesheet" href="./launcher.css">
+</head>
+<body>
+<header class="titlebar">
+  <div class="tb-brand">
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color:var(--accent)">
+      <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+      <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+      <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+      <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+    </svg>
+    <span id="tb-app-name">narciFarm Desktop</span>
+    <span id="tb-app-tag" class="tb-tag">v0.10.0</span>
+  </div>
+  <div class="spacer"></div>
+  <div class="tb-controls">
+    <button id="win-min" class="tb-btn" title="最小化">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12h14"/></svg>
+    </button>
+    <button id="win-close" class="tb-btn close" title="关闭">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+    </button>
+  </div>
+</header>
+
+<main class="launcher-shell">
+  <section class="control-pane">
+    <div id="launcher-eyebrow" class="eyebrow">DESKTOP CONTROL PLANE</div>
+    <h1 id="launcher-headline" class="headline">连接或启动设备农场中心</h1>
+    <p id="launcher-subcopy" class="subcopy">选择本地托管运行 FastAPI 控制服务，或直接接入局域网/远端 narciFarm 中心节点。进入控制台后可将任意设备弹出为独立桌面窗口。</p>
+
+    <div id="mode-switch" class="mode-switch" role="tablist">
+      <button id="mode-local" class="mode-btn active" type="button">本地托管服务</button>
+      <button id="mode-remote" class="mode-btn" type="button">连接远程中心</button>
+    </div>
+
+    <div id="panel-local" class="form-card">
+      <label class="field-label" for="local-port">本地服务监听端口 (127.0.0.1)</label>
+      <input id="local-port" type="number" min="1024" max="65535" value="8555">
+      <div class="field-hint">若端口已有运行中的 narciFarm 服务，将直接复用并接入；否则由桌面端自动拉起 uvicorn 进程并在退出时清理。</div>
+    </div>
+
+    <div id="panel-remote" class="form-card hidden">
+      <div class="remote-grid">
+        <div class="field-col">
+          <label class="field-label" for="remote-proto">协议</label>
+          <select id="remote-proto">
+            <option value="http" selected>http</option>
+            <option value="https">https</option>
+          </select>
+        </div>
+        <div class="field-col">
+          <label class="field-label" for="remote-host">服务端 IP / 主机</label>
+          <input id="remote-host" type="text" value="127.0.0.1" placeholder="127.0.0.1 或局域网 IP">
+        </div>
+        <div class="field-col">
+          <label class="field-label" for="remote-port">端口</label>
+          <input id="remote-port" type="number" min="1" max="65535" value="8555">
+        </div>
+      </div>
+      <div class="field-hint">默认连接 127.0.0.1:8555；可直接修改 IP 与端口，或在主机框粘贴完整地址（如 http://192.168.1.100:8555）。</div>
+      <div id="recent-list" class="recent-chips"></div>
+    </div>
+
+    <div class="actions-row">
+      <label class="chk">
+        <input type="checkbox" id="auto-connect" checked>
+        <span>启动桌面端时自动连接</span>
+      </label>
+      <div class="spacer"></div>
+      <button id="btn-cancel-auto" class="btn ghost hidden" type="button">暂停自动连接</button>
+      <button id="btn-connect" class="btn primary" type="button">启动并进入控制台</button>
+    </div>
+
+    <div id="connect-status" class="status-banner">准备就绪</div>
+
+    <div id="quick-links" class="quick-links">
+      <button id="btn-folder-captures" class="btn small" type="button">打开截图目录</button>
+      <button id="btn-folder-reports" class="btn small" type="button">打开报告目录</button>
+      <button id="btn-folder-data" class="btn small" type="button">打开数据目录</button>
+    </div>
+  </section>
+
+  <section class="telemetry-pane">
+    <div class="tele-header">
+      <div class="tele-title">
+        <span id="tele-dot" class="dot"></span>
+        <span>实时引导遥测</span>
+      </div>
+      <div class="tele-actions">
+        <span id="tele-state" class="state-pill">IDLE</span>
+        <button id="btn-clear-log" class="btn small ghost" type="button">清空</button>
+      </div>
+    </div>
+    <pre id="boot-log" class="boot-log">[desktop] 等待连接指令...</pre>
+  </section>
+</main>
+
+<script src="./launcher.js"></script>
+</body>
+</html>

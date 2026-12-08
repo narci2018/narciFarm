@@ -1,0 +1,29 @@
+{
+  "appId": "io.narcifarm.client",
+  "productName": "narciFarm Client",
+  "publish": [],
+  "extraMetadata": {
+    "name": "narcifarm-client",
+    "narciRole": "client"
+  },
+  "directories": {
+    "output": "dist-client"
+  },
+  "files": [
+    "main.js",
+    "preload.js",
+    "renderer/**/*",
+    "assets/**/*"
+  ],
+  "extraResources": [],
+  "win": {
+    "target": [
+      "portable"
+    ],
+    "icon": "assets/icon.ico",
+    "signAndEditExecutable": false
+  },
+  "portable": {
+    "artifactName": "narciFarmClient.exe"
+  }
+}

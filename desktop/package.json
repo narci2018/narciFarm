@@ -1,0 +1,48 @@
+{
+  "name": "narcifarm-desktop",
+  "version": "0.10.0",
+  "description": "narciFarm Desktop Console (Electron) — Obsidian Telemetry Cockpit for Android Device Farm",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "start:client": "electron . --client",
+    "dev": "electron . --dev",
+    "build:win": "electron-builder --win --publish never",
+    "build:client": "electron-builder --win --config electron-builder.client.json --publish never"
+  },
+  "build": {
+    "appId": "io.narcifarm.desktop",
+    "productName": "narciFarm Desktop",
+    "publish": [],
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer/**/*",
+      "assets/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "../build_stage/backend/narci-backend.exe",
+        "to": "backend/narci-backend.exe"
+      }
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "icon": "assets/icon.ico",
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "narciFarm.exe"
+    }
+  },
+  "devDependencies": {
+    "electron": "^35.1.5",
+    "electron-builder": "^25.1.8"
+  }
+}
