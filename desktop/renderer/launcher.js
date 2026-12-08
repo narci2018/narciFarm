@@ -8,6 +8,25 @@
   let isClientOnly = false;
   let autoTimer = null;
   let connecting = false;
+  const THEME_MOON = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
+  const THEME_SUN = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+
+  function applyLauncherTheme(theme, syncMain = true) {
+    const clean = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = clean;
+    try { localStorage.setItem('narciFarm.theme', clean); } catch (_e) {}
+    const btn = $('btn-launcher-theme');
+    if (btn) {
+      const isLight = clean === 'light';
+      btn.innerHTML =
+        `<span class="ts-seg${!isLight ? ' active' : ''}" style="pointer-events:none">${THEME_MOON}<span>深色</span></span>` +
+        `<span class="ts-seg${isLight ? ' active' : ''}" style="pointer-events:none">${THEME_SUN}<span>浅白</span></span>`;
+      btn.title = isLight ? '当前：浅白主题（点击切换深色）' : '当前：深色主题（点击切换浅白）';
+    }
+    if (syncMain && desk && typeof desk.setTheme === 'function') {
+      desk.setTheme(clean).catch(() => {});
+    }
+  }
 
   function appendLog(line) {
     const el = $('boot-log');
@@ -120,6 +139,14 @@
 
   $('win-min').onclick = () => desk && desk.minimize();
   $('win-close').onclick = () => desk && desk.close();
+  const themeBtn = $('btn-launcher-theme');
+  if (themeBtn) {
+    applyLauncherTheme(document.documentElement.dataset.theme || 'dark', false);
+    themeBtn.onclick = () => {
+      cancelAuto();
+      applyLauncherTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light', true);
+    };
+  }
   $('mode-local').onclick = () => { cancelAuto(); setMode('local'); };
   $('mode-remote').onclick = () => { cancelAuto(); setMode('remote'); };
   $('btn-connect').onclick = doConnect;
@@ -156,11 +183,15 @@
       if (st && st.running) setTeleState('ONLINE', 'live');
       else if (st && st.running === false) setTeleState('STOPPED', 'err');
     });
+    if (typeof desk.onThemeChanged === 'function') {
+      desk.onThemeChanged((t) => applyLauncherTheme(t, false));
+    }
 
     Promise.all([
       typeof desk.getAppInfo === 'function' ? desk.getAppInfo() : Promise.resolve({ isClientOnly: false }),
       desk.getConfig(),
     ]).then(([info, cfg]) => {
+      applyLauncherTheme(cfg.theme || document.documentElement.dataset.theme || 'dark', false);
       isClientOnly = !!(info && info.isClientOnly);
       if (isClientOnly) {
         document.title = 'narciFarm Client';

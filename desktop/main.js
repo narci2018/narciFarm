@@ -48,6 +48,7 @@ function loadConfig() {
   const defaults = IS_CLIENT_ONLY
     ? {
         mode: 'remote',
+        theme: 'dark',
         host: '127.0.0.1',
         port: 8555,
         remotePort: 8555,
@@ -58,6 +59,7 @@ function loadConfig() {
       }
     : {
         mode: 'local',
+        theme: 'dark',
         host: '127.0.0.1',
         port: 8555,
         remotePort: 8555,
@@ -268,7 +270,27 @@ function loadLauncher(manual = false) {
   }
 }
 
+function getThemeBg(theme) {
+  return theme === 'light' ? '#F6F8FA' : '#0B0E11';
+}
+
+function broadcastTheme(theme) {
+  const clean = theme === 'light' ? 'light' : 'dark';
+  const bg = getThemeBg(clean);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setBackgroundColor(bg);
+    mainWindow.webContents.send('desktop:themeChanged', clean);
+  }
+  mirrorWindows.forEach((win) => {
+    if (win && !win.isDestroyed()) {
+      win.setBackgroundColor(bg);
+      win.webContents.send('desktop:themeChanged', clean);
+    }
+  });
+}
+
 function createMainWindow() {
+  const cfg = loadConfig();
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -276,7 +298,7 @@ function createMainWindow() {
     minHeight: 680,
     title: IS_CLIENT_ONLY ? 'narciFarm Client' : 'narciFarm Desktop',
     frame: false,
-    backgroundColor: '#0B0E11',
+    backgroundColor: getThemeBg(cfg.theme),
     icon: ICON_PATH,
     show: false,
     webPreferences: {
@@ -309,13 +331,14 @@ function openMirrorWindow(serial, quality = 'medium') {
     return { ok: true, reused: true };
   }
 
+  const cfg = loadConfig();
   const win = new BrowserWindow({
     width: 410,
     height: 820,
     minWidth: 320,
     minHeight: 520,
     frame: false,
-    backgroundColor: '#0B0E11',
+    backgroundColor: getThemeBg(cfg.theme),
     icon: ICON_PATH,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -440,6 +463,13 @@ function registerIpc() {
 
   ipcMain.handle('desktop:getConfig', () => loadConfig());
   ipcMain.handle('desktop:saveConfig', (_e, partial) => saveConfig(partial));
+  ipcMain.handle('desktop:getTheme', () => (loadConfig().theme === 'light' ? 'light' : 'dark'));
+  ipcMain.handle('desktop:setTheme', (_e, theme) => {
+    const clean = theme === 'light' ? 'light' : 'dark';
+    saveConfig({ theme: clean });
+    broadcastTheme(clean);
+    return clean;
+  });
   ipcMain.handle('desktop:getServerUrl', () => activeServerUrl);
   ipcMain.handle('desktop:getAppInfo', () => ({
     isClientOnly: IS_CLIENT_ONLY,
@@ -455,7 +485,9 @@ function registerIpc() {
     saveConfig({ mode: 'local', port: p });
     const res = await ensureLocalBackend(p);
     if (res.ok && mainWindow && !mainWindow.isDestroyed()) {
-      await mainWindow.loadURL(res.url);
+      const target = new URL(res.url);
+      if (loadConfig().theme === 'light') target.searchParams.set('theme', 'light');
+      await mainWindow.loadURL(target.toString());
     }
     return res;
   });
@@ -493,7 +525,9 @@ function registerIpc() {
       recentUrls: recent,
     });
     if (mainWindow && !mainWindow.isDestroyed()) {
-      await mainWindow.loadURL(clean);
+      const target = new URL(clean);
+      if (loadConfig().theme === 'light') target.searchParams.set('theme', 'light');
+      await mainWindow.loadURL(target.toString());
     }
     return { ok: true, url: clean, version: probe.version };
   });

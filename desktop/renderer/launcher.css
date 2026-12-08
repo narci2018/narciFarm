@@ -21,6 +21,28 @@
   --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", monospace;
 }
 
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f6f8fa;
+  --surface-1: #ffffff;
+  --surface-2: #ffffff;
+  --surface-3: #eef2f6;
+  --terminal: #12171e;
+  --border: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.18);
+  --ink: #14181f;
+  --ink-muted: #5a6577;
+  --ink-dim: #8a95a5;
+  --accent: #0f8c7e;
+  --accent-hover: #0d796d;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(15, 140, 126, 0.10);
+  --accent-ring: rgba(15, 140, 126, 0.24);
+  --ok: #16a34a;
+  --warn: #ca8a04;
+  --bad: #dc2626;
+}
+
 *, *::before, *::after { box-sizing: border-box; }
 html, body {
   margin: 0; padding: 0; height: 100dvh; overflow: hidden;
@@ -51,6 +73,17 @@ html, body {
 }
 .tb-btn:hover { background: var(--surface-3); color: var(--ink); }
 .tb-btn.close:hover { background: var(--bad); color: #fff; }
+.theme-switch {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 99px;
+  color: var(--ink-muted); cursor: pointer; margin-right: 8px;
+}
+.theme-switch:hover { border-color: var(--border-strong); color: var(--ink); }
+.theme-switch .ts-seg {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px;
+  border-radius: 99px; font-size: 11px; font-weight: 500; line-height: 1.2; color: var(--ink-muted);
+}
+.theme-switch .ts-seg.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 
 .launcher-shell {
   height: calc(100dvh - 36px);
@@ -140,6 +173,11 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 2px v
 }
 .status-banner.error { border-left-color: var(--bad); color: #fca5a5; }
 .status-banner.ok { border-left-color: var(--ok); color: #86efac; }
+[data-theme="light"] .status-banner.error { color: #b91c1c; background: rgba(220, 38, 38, 0.06); }
+[data-theme="light"] .status-banner.ok { color: #15803d; background: rgba(22, 163, 74, 0.06); }
+[data-theme="light"] .tele-header .state-pill { background: var(--surface-3); }
+[data-theme="light"] .form-card { box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05); }
+[data-theme="light"] .boot-log { background: #f8fafc; color: #1e293b; border-color: var(--border); }
 
 .quick-links { margin-top: auto; display: flex; gap: 8px; flex-wrap: wrap; padding-top: 8px; }
 

@@ -38,6 +38,17 @@
   .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
   .btn.pinned { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
   .btn.close:hover { background: var(--bad); border-color: var(--bad); color: #fff; }
+  .theme-switch {
+    display: inline-flex; align-items: center; gap: 2px; padding: 2px; min-height: 24px;
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 99px;
+    color: var(--ink-muted); cursor: pointer; white-space: nowrap; flex-shrink: 0;
+  }
+  .theme-switch:hover { border-color: var(--border-strong); color: var(--ink); }
+  .theme-switch .ts-seg {
+    display: inline-flex; align-items: center; gap: 3px; padding: 2px 6px;
+    border-radius: 99px; font-size: 11px; font-weight: 500; line-height: 1.2; color: var(--ink-muted);
+  }
+  .theme-switch .ts-seg.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   select, input {
     background: var(--surface-3); color: var(--ink); border: 1px solid var(--border);
     border-radius: 6px; padding: 4px 8px; min-height: 26px; font-size: 12px; font-family: inherit;
@@ -74,6 +85,7 @@
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     gap: 10px; z-index: 20;
   }
+  [data-theme="light"] .mm-loading { background: rgba(246,248,250,0.94); }
   .mm-loading.hidden { display: none; }
   .spinner {
     width: 120px; height: 4px; border-radius: 99px;
@@ -101,6 +113,7 @@
   <span id="pop-serial" class="pop-serial">---</span>
   <span id="pop-fps" class="pop-badge">连接中</span>
   <div class="spacer"></div>
+  <button id="pop-theme" class="theme-switch" title="切换深色 / 浅白主题"></button>
   <select id="pop-quality" title="切换画质并重连">
     <option value="high">高画质</option>
     <option value="medium" selected>均衡</option>
@@ -159,7 +172,30 @@
   document.title = `narciFarm — ${serial}`;
 
   const desk = window.narciDesktop;
+  const popThemeBtn = document.getElementById('pop-theme');
+  const POP_MOON = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
+  const POP_SUN = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+  function applyPopTheme(t, syncElectron = true) {
+    const clean = t === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = clean;
+    try { localStorage.setItem('narciFarm.theme', clean); } catch (e) {}
+    if (popThemeBtn) {
+      const isLight = clean === 'light';
+      popThemeBtn.innerHTML =
+        `<span class="ts-seg${!isLight ? ' active' : ''}" style="pointer-events:none">${POP_MOON}<span>深色</span></span>` +
+        `<span class="ts-seg${isLight ? ' active' : ''}" style="pointer-events:none">${POP_SUN}<span>浅白</span></span>`;
+    }
+    if (syncElectron && desk && typeof desk.setTheme === 'function') {
+      desk.setTheme(clean).catch(() => {});
+    }
+  }
+  applyPopTheme(document.documentElement.dataset.theme || 'dark', false);
+  if (popThemeBtn) {
+    popThemeBtn.onclick = () => applyPopTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light', true);
+  }
   if (desk) {
+    if (typeof desk.getTheme === 'function') desk.getTheme().then((t) => applyPopTheme(t, false)).catch(() => {});
+    if (typeof desk.onThemeChanged === 'function') desk.onThemeChanged((t) => applyPopTheme(t, false));
     const pinBtn = document.getElementById('pop-pin');
     const closeBtn = document.getElementById('pop-close');
     pinBtn.classList.remove('hidden');

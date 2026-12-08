@@ -5,6 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>narciFarm Desktop</title>
 <link rel="stylesheet" href="./launcher.css">
+<script>
+(function () {
+  try {
+    if (localStorage.getItem('narciFarm.theme') === 'light') {
+      document.documentElement.dataset.theme = 'light';
+    }
+  } catch (e) {}
+})();
+</script>
 </head>
 <body>
 <header class="titlebar">
@@ -19,6 +28,7 @@
     <span id="tb-app-tag" class="tb-tag">v0.10.0</span>
   </div>
   <div class="spacer"></div>
+  <button id="btn-launcher-theme" class="theme-switch" type="button" title="切换深色 / 浅白主题"></button>
   <div class="tb-controls">
     <button id="win-min" class="tb-btn" title="最小化">
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12h14"/></svg>

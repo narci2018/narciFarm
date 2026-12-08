@@ -34,27 +34,56 @@
     logs: ['实时日志', 'WebSocket 实时聚合服务事件流与诊断输出'],
   };
 
-  // 1) Replace emojis injected dynamically by app.js with crisp SVGs
-  function syncThemeIcon() {
-    const btn = document.getElementById('btn-theme');
+  // 1) Replace emojis injected dynamically by app.js with crisp SVGs & segmented theme pills
+  function renderThemePill(btn, isLight) {
     if (!btn) return;
-    const isLight = document.documentElement.dataset.theme === 'light';
-    const want = isLight ? 'sun' : 'moon';
-    if (btn.dataset.svgTheme === want && btn.querySelector('svg') && btn.childNodes.length === 1) {
+    const want = isLight ? 'light' : 'dark';
+    if (btn.dataset.svgTheme === want && btn.querySelector('.ts-seg')) {
       return;
     }
     btn.dataset.svgTheme = want;
-    btn.innerHTML = isLight ? SVG.sun : SVG.moon;
+    btn.innerHTML =
+      `<span class="ts-seg${!isLight ? ' active' : ''}" style="pointer-events:none">${SVG.moon}<span>深色</span></span>` +
+      `<span class="ts-seg${isLight ? ' active' : ''}" style="pointer-events:none">${SVG.sun}<span>浅白</span></span>`;
+    btn.title = isLight ? '当前：浅白主题（点击切换深色）' : '当前：深色主题（点击切换浅白）';
+  }
+
+  let themeSyncReady = !window.narciDesktop;
+
+  function setAppTheme(theme, syncElectron = true) {
+    const clean = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = clean;
+    try { localStorage.setItem('narciFarm.theme', clean); } catch (e) {}
+    syncThemeIcon(syncElectron);
+  }
+
+  function syncThemeIcon(syncElectron = true) {
+    const isLight = document.documentElement.dataset.theme === 'light';
+    const want = isLight ? 'light' : 'dark';
+    ['btn-theme', 'login-theme-btn', 'dt-theme-btn'].forEach((id) => {
+      renderThemePill(document.getElementById(id), isLight);
+    });
+    if (syncElectron && themeSyncReady && window.narciDesktop && typeof window.narciDesktop.setTheme === 'function') {
+      if (document.documentElement.dataset.electronSyncedTheme !== want) {
+        document.documentElement.dataset.electronSyncedTheme = want;
+        window.narciDesktop.setTheme(want).catch(() => {});
+      }
+    }
   }
 
   function installSvgObservers() {
     syncThemeIcon();
-    const themeObs = new MutationObserver(() => syncThemeIcon());
+    const loginThemeBtn = document.getElementById('login-theme-btn');
+    if (loginThemeBtn) {
+      loginThemeBtn.onclick = () => setAppTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
+    }
+
+    const themeObs = new MutationObserver(() => syncThemeIcon(true));
     themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 
     const btnTheme = document.getElementById('btn-theme');
     if (btnTheme) {
-      new MutationObserver(() => syncThemeIcon())
+      new MutationObserver(() => syncThemeIcon(false))
         .observe(btnTheme, { childList: true, characterData: true });
     }
 
@@ -364,6 +393,7 @@
       bind('dt-max-btn', () => desk.maximize());
       bind('dt-close-btn', () => desk.close());
       bind('dt-switch-server', () => desk.openLauncher());
+      bind('dt-theme-btn', () => setAppTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light'));
       bind('dt-open-web', () => {
         if (typeof desk.getServerUrl === 'function' && typeof desk.openExternal === 'function') {
           desk.getServerUrl().then((u) => { if (u) desk.openExternal(u); }).catch(() => {});
@@ -371,6 +401,7 @@
       });
       bind('dt-open-captures', () => desk.openFolder('captures'));
       bind('dt-open-reports', () => desk.openFolder('reports'));
+      syncThemeIcon(false);
 
       const pinBtn = document.getElementById('dt-pin-btn');
       if (pinBtn && typeof desk.toggleAlwaysOnTop === 'function') {
@@ -402,6 +433,26 @@
         bind('shutdown-open-launcher', () => desk.openLauncher());
         bind('shutdown-close-win', () => desk.close());
       }
+    }
+
+    if (typeof desk.getTheme === 'function') {
+      desk.getTheme().then((t) => {
+        themeSyncReady = true;
+        if (t === 'light' || t === 'dark') {
+          document.documentElement.dataset.electronSyncedTheme = t;
+          setAppTheme(t, false);
+        }
+      }).catch(() => { themeSyncReady = true; });
+    } else {
+      themeSyncReady = true;
+    }
+    if (typeof desk.onThemeChanged === 'function') {
+      desk.onThemeChanged((t) => {
+        if (t === 'light' || t === 'dark') {
+          document.documentElement.dataset.electronSyncedTheme = t;
+          setAppTheme(t, false);
+        }
+      });
     }
 
     bindTitlebarControls();

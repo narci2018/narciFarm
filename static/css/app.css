@@ -137,6 +137,47 @@ input[type="file"] { color: var(--ink-muted); font-size: 12px; }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .filelabel { display: inline-flex; align-items: center; cursor: pointer; }
 
+/* ---------- Segmented Theme Switcher (Obsidian / Porcelain) ---------- */
+.theme-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  min-height: 32px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  color: var(--ink-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: border-color var(--t-fast) var(--ease-spring), transform 90ms ease;
+}
+.theme-switch:hover { border-color: var(--border-strong); color: var(--ink); }
+.theme-switch:active { transform: translateY(1px); }
+.theme-switch:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--accent-ring); }
+.theme-switch .ts-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--ink-muted);
+  transition: background-color var(--t-fast) var(--ease-spring), color var(--t-fast) var(--ease-spring);
+}
+.theme-switch .ts-seg svg { width: 12px; height: 12px; flex-shrink: 0; }
+.theme-switch .ts-seg.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.theme-switch.compact { min-height: 24px; padding: 2px; }
+.theme-switch.compact .ts-seg { padding: 2px 7px; font-size: 11px; }
+.theme-switch.compact .ts-seg svg { width: 11px; height: 11px; }
+
 /* ---------- Electron Frameless Titlebar ---------- */
 .desktop-titlebar {
   height: 34px;
@@ -197,6 +238,10 @@ input[type="file"] { color: var(--ink-muted); font-size: 12px; }
 
 body.is-electron .topbar { top: 34px; }
 body.is-electron .layout { min-height: calc(100dvh - 86px); }
+body.is-electron .login-view { top: 34px; }
+body.is-electron .login-split { min-height: calc(100dvh - 34px); }
+body.is-electron .login-pane-top { display: none; }
+body.is-electron #btn-theme { display: none; }
 
 /* ---------- Asymmetric Split-Screen Login View ---------- */
 .login-view {
@@ -297,11 +342,24 @@ body.is-electron .layout { min-height: calc(100dvh - 86px); }
 }
 .login-form-pane {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: center;
-  padding: 36px 28px;
+  justify-content: space-between;
+  padding: 24px 28px 36px;
   background: var(--bg);
 }
+.login-pane-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.login-pane-footer { min-height: 24px; }
+.login-schematic .sch-card { fill: var(--surface-1); stroke: var(--border-strong); }
+.login-schematic .sch-screen { fill: var(--bg); stroke: var(--border); }
+.login-schematic .sch-node { fill: var(--surface-2); stroke: var(--border-strong); }
+[data-theme="light"] .confirm-modal { background: rgba(15, 23, 42, 0.36); }
 .login-card {
   background: var(--surface-2);
   border: 1px solid var(--border-strong);
@@ -792,6 +850,8 @@ body.is-electron .layout { min-height: calc(100dvh - 86px); }
 .log-info { color: #cbd5e1; }
 .log-warn { color: var(--warn); }
 .log-error { color: var(--bad); }
+[data-theme="light"] .console-out { background: #f8fafc; color: #1e293b; }
+[data-theme="light"] .log-info { color: #334155; }
 
 .capture-grid {
   display: grid;

@@ -7,6 +7,26 @@
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/static/css/design-tokens.css?v=060">
 <link rel="stylesheet" href="/static/css/app.css?v=060">
+<script>
+(function () {
+  try {
+    var sp = new URLSearchParams(window.location.search);
+    var qsTheme = sp.get('theme');
+    if (qsTheme === 'light' || qsTheme === 'dark') {
+      localStorage.setItem('narciFarm.theme', qsTheme);
+      if (window.history && window.history.replaceState) {
+        sp.delete('theme');
+        var q = sp.toString();
+        window.history.replaceState(null, '', window.location.pathname + (q ? '?' + q : '') + window.location.hash);
+      }
+    }
+    var saved = qsTheme || localStorage.getItem('narciFarm.theme');
+    document.documentElement.dataset.theme = saved === 'light' ? 'light' : 'dark';
+  } catch (e) {
+    document.documentElement.dataset.theme = 'dark';
+  }
+})();
+</script>
 </head>
 <body>
 
@@ -27,6 +47,7 @@
     <span id="dt-server-url">127.0.0.1:8555</span>
   </button>
   <div class="spacer"></div>
+  <button id="dt-theme-btn" class="theme-switch compact dt-nodrag" title="切换深色 / 浅白主题"></button>
   <button id="dt-open-web" class="btn small ghost dt-nodrag" title="在系统默认浏览器打开 WebUI">浏览器打开</button>
   <button id="dt-open-captures" class="btn small ghost dt-nodrag" title="打开截图目录">截图目录</button>
   <button id="dt-open-reports" class="btn small ghost dt-nodrag" title="打开报告目录">报告目录</button>
@@ -68,31 +89,31 @@
 
         <div class="login-schematic" aria-hidden="true">
           <svg viewBox="0 0 420 156" width="100%" height="156" fill="none">
-            <rect x="8" y="14" width="78" height="128" rx="9" stroke="rgba(148,163,184,0.28)" stroke-width="1.4" fill="rgba(17,22,28,0.9)"/>
-            <rect x="14" y="24" width="66" height="102" rx="4" fill="#0B0E11" stroke="rgba(148,163,184,0.16)"/>
+            <rect class="sch-card" x="8" y="14" width="78" height="128" rx="9" stroke-width="1.4"/>
+            <rect class="sch-screen" x="14" y="24" width="66" height="102" rx="4"/>
             <circle cx="47" cy="134" r="2.5" fill="#18A999"/>
             <line x1="22" y1="42" x2="68" y2="42" stroke="#18A999" stroke-width="1.6"/>
-            <line x1="22" y1="56" x2="56" y2="56" stroke="rgba(148,163,184,0.3)" stroke-width="1.4"/>
+            <line x1="22" y1="56" x2="56" y2="56" stroke="rgba(148,163,184,0.45)" stroke-width="1.4"/>
             <rect x="22" y="72" width="50" height="36" rx="4" stroke="rgba(24,169,153,0.45)" fill="rgba(24,169,153,0.08)"/>
 
-            <rect x="114" y="14" width="78" height="128" rx="9" stroke="rgba(148,163,184,0.28)" stroke-width="1.4" fill="rgba(17,22,28,0.9)"/>
-            <rect x="120" y="24" width="66" height="102" rx="4" fill="#0B0E11" stroke="rgba(148,163,184,0.16)"/>
+            <rect class="sch-card" x="114" y="14" width="78" height="128" rx="9" stroke-width="1.4"/>
+            <rect class="sch-screen" x="120" y="24" width="66" height="102" rx="4"/>
             <circle cx="153" cy="134" r="2.5" fill="#22C55E"/>
-            <line x1="128" y1="42" x2="174" y2="42" stroke="rgba(148,163,184,0.35)" stroke-width="1.6"/>
-            <rect x="128" y="56" width="50" height="52" rx="4" stroke="rgba(148,163,184,0.22)"/>
+            <line x1="128" y1="42" x2="174" y2="42" stroke="rgba(148,163,184,0.45)" stroke-width="1.6"/>
+            <rect x="128" y="56" width="50" height="52" rx="4" stroke="rgba(148,163,184,0.32)"/>
 
-            <rect x="220" y="14" width="78" height="128" rx="9" stroke="rgba(148,163,184,0.28)" stroke-width="1.4" fill="rgba(17,22,28,0.9)"/>
-            <rect x="226" y="24" width="66" height="102" rx="4" fill="#0B0E11" stroke="rgba(148,163,184,0.16)"/>
+            <rect class="sch-card" x="220" y="14" width="78" height="128" rx="9" stroke-width="1.4"/>
+            <rect class="sch-screen" x="226" y="24" width="66" height="102" rx="4"/>
             <circle cx="259" cy="134" r="2.5" fill="#22C55E"/>
             <polyline points="234,96 248,74 260,84 278,54" stroke="#18A999" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
 
             <rect x="326" y="14" width="86" height="128" rx="9" stroke="rgba(24,169,153,0.45)" stroke-width="1.4" fill="rgba(24,169,153,0.06)"/>
             <line x1="340" y1="36" x2="398" y2="36" stroke="#18A999" stroke-width="1.6"/>
-            <line x1="340" y1="54" x2="386" y2="54" stroke="rgba(148,163,184,0.35)" stroke-width="1.4"/>
-            <line x1="340" y1="70" x2="392" y2="70" stroke="rgba(148,163,184,0.35)" stroke-width="1.4"/>
-            <rect x="340" y="90" width="58" height="34" rx="5" fill="#11161C" stroke="rgba(148,163,184,0.2)"/>
+            <line x1="340" y1="54" x2="386" y2="54" stroke="rgba(148,163,184,0.45)" stroke-width="1.4"/>
+            <line x1="340" y1="70" x2="392" y2="70" stroke="rgba(148,163,184,0.45)" stroke-width="1.4"/>
+            <rect class="sch-node" x="340" y="90" width="58" height="34" rx="5"/>
             <circle cx="352" cy="107" r="3" fill="#18A999"/>
-            <line x1="362" y1="107" x2="388" y2="107" stroke="rgba(241,245,249,0.5)" stroke-width="1.5"/>
+            <line x1="362" y1="107" x2="388" y2="107" stroke="rgba(148,163,184,0.55)" stroke-width="1.5"/>
 
             <line x1="86" y1="78" x2="114" y2="78" stroke="rgba(24,169,153,0.5)" stroke-dasharray="3 3"/>
             <line x1="192" y1="78" x2="220" y2="78" stroke="rgba(24,169,153,0.5)" stroke-dasharray="3 3"/>
@@ -110,6 +131,9 @@
     </section>
 
     <section class="login-form-pane">
+      <div class="login-pane-top">
+        <button id="login-theme-btn" type="button" class="theme-switch" title="切换深色 / 浅白主题"></button>
+      </div>
       <div class="login-card">
         <div class="login-logo">
           <span class="brand-mark">
@@ -135,6 +159,7 @@
         <div id="login-err" class="hint" style="color:var(--bad);min-height:18px"></div>
         <div class="hint">首次部署默认管理员凭据: <span class="mono">admin / admin</span></div>
       </div>
+      <div class="login-pane-footer"></div>
     </section>
   </div>
 </div>
@@ -197,9 +222,7 @@
            title="同意后会上报页面操作与回放（输入内容、日志文本已遮罩，设备画面不录制），用于改进体验">
       <input type="checkbox" id="an-consent"> 使用分析
     </label>
-    <button id="btn-theme" class="btn icon-only" title="切换深浅主题">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
-    </button>
+    <button id="btn-theme" class="theme-switch" title="切换深色 / 浅白主题"></button>
     <button id="btn-shutdown" class="btn danger">关闭服务</button>
   </div>
 </header>

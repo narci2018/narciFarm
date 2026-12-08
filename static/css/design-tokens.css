@@ -67,15 +67,15 @@
   color-scheme: light;
 
   /* Light Companion: Architectural Porcelain */
-  --bg: #f4f6f8;
+  --bg: #f6f8fa;
   --surface-1: #ffffff;
   --surface-2: #ffffff;
-  --surface-3: #e9edf2;
+  --surface-3: #eef2f6;
   --surface-bezel: #161c24;
   --surface-terminal: #12171e;
 
-  --border: rgba(15, 23, 42, 0.10);
-  --border-strong: rgba(15, 23, 42, 0.20);
+  --border: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.18);
 
   --ink: #14181f;
   --ink-muted: #5a6577;
