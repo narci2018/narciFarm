@@ -3,6 +3,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import threading
 import time
 from contextlib import asynccontextmanager, suppress
@@ -259,11 +260,56 @@ async def api_devices(refresh: bool = False, request: Request = None):
     return out
 
 
+@app.get("/api/devices/lan_info")
+async def api_lan_info():
+    return {"cidrs": adb.detect_local_cidrs()}
+
+
 @app.post("/api/devices/scan_lan")
 async def api_scan_lan(body: dict = None):
     body = body or {}
-    found = await adb.scan_lan(body.get("cidr", "192.168.1.0/24"), int(body.get("port", 5555)))
-    return {"found": found}
+    raw_cidr = body.get("cidr")
+    port = max(1, min(65535, int(body.get("port", 5555))))
+    if not raw_cidr or str(raw_cidr).strip().lower() == "auto":
+        cidrs = adb.detect_local_cidrs()
+    else:
+        cidrs = [c.strip() for c in re.split(r"[\s,;]+", str(raw_cidr)) if c.strip()]
+    include_mdns = bool(body.get("mdns", True))
+    try:
+        found = await adb.scan_lan(",".join(cidrs), port=port, include_mdns=include_mdns)
+    except ValueError as e:
+        raise HTTPException(400, f"网段格式无效: {e}")
+    if found:
+        with suppress(Exception):
+            await refresh_devices()
+    return {"found": found, "cidrs": cidrs, "port": port}
+
+
+@app.post("/api/devices/connect")
+async def api_connect_device(body: dict = None):
+    body = body or {}
+    serial = str(body.get("serial") or "").strip()
+    if not serial:
+        host = str(body.get("host") or "").strip()
+        port = max(1, min(65535, int(body.get("port", 5555))))
+        if host:
+            serial = host if ":" in host else f"{host}:{port}"
+    if not serial:
+        raise HTTPException(400, "请输入设备 IP:端口")
+    out = await adb.connect(serial)
+    ok = "connected" in out.lower()
+    if ok:
+        with suppress(Exception):
+            await refresh_devices()
+    return {"ok": ok, "serial": serial, "out": out}
+
+
+@app.post("/api/devices/{serial}/tcpip")
+async def api_device_tcpip(serial: str, body: dict = None):
+    body = body or {}
+    port = int(body.get("port", 5555))
+    out = await adb.enable_tcpip(serial, port=port)
+    return {"ok": True, "port": port, "out": out}
 
 
 @app.post("/api/devices/refresh")

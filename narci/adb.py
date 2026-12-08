@@ -4,8 +4,10 @@
 """
 import asyncio
 import contextlib
+import ipaddress
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import time
@@ -115,19 +117,152 @@ async def disconnect(serial: str) -> str:
     return out.decode("utf-8", "replace").strip() or f"rc={rc}"
 
 
-async def scan_lan(cidr: str = "192.168.1.0/24", port: int = 5555) -> list[str]:
-    """扫描局域网开启 adb over TCP(5555) 的设备并尝试连接。"""
-    import ipaddress
-    net = ipaddress.ip_network(cidr, strict=False)
-    hosts = [str(h) for h in net.hosts()]
-    found: list[str] = []
-    sem = asyncio.Semaphore(64)
+def detect_local_cidrs(max_cidrs: int = 6) -> list[str]:
+    """自动探测本机处于激活状态的局域网 IPv4 /24 网段（主路由网卡优先）。"""
+    candidates: list[str] = []
+
+    # 1) 非阻塞 UDP connect 探测默认出口网卡 IP（不实际发包）
+    for probe_host in ("223.5.5.5", "8.8.8.8"):
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect((probe_host, 80))
+            ip = s.getsockname()[0]
+            if ip:
+                candidates.append(ip)
+                break
+        except OSError:
+            pass
+        finally:
+            if s is not None:
+                with contextlib.suppress(OSError):
+                    s.close()
+
+    # 2) 枚举主机所有 IPv4 地址，补充双网卡/Wi-Fi/有线场景
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addr = info[4][0]
+            if addr:
+                candidates.append(addr)
+    except OSError:
+        pass
+
+    primary = candidates[0] if candidates else None
+    seen: list[str] = []
+    seen_set: set[str] = set()
+
+    def _sort_key(ip_str: str) -> tuple[int, int, str]:
+        try:
+            obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return (9, 9, ip_str)
+        if ip_str == primary:
+            return (0, 0, ip_str)
+        if ip_str.startswith("192.168."):
+            return (1, 0, ip_str)
+        if isinstance(obj, ipaddress.IPv4Address) and obj.is_private:
+            return (2, 0, ip_str)
+        return (3, 0, ip_str)
+
+    for ip_str in sorted(set(candidates), key=_sort_key):
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if not isinstance(ip_obj, ipaddress.IPv4Address):
+            continue
+        if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+            continue
+        if not ip_obj.is_private:
+            continue
+        cidr = str(ipaddress.ip_network(f"{ip_str}/24", strict=False))
+        if cidr not in seen_set:
+            seen_set.add(cidr)
+            seen.append(cidr)
+            if len(seen) >= max_cidrs:
+                break
+
+    return seen or ["192.168.1.0/24"]
+
+
+_MDNS_ENDPOINT_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})\b")
+
+
+async def discover_mdns_targets(timeout: float = 3.0) -> list[str]:
+    """查询 `adb mdns services`，发现已开启 mDNS（含 Android 无线调试）的目标地址。"""
+    targets: list[str] = []
+    seen: set[str] = set()
+    try:
+        rc, out, _ = await _run(["mdns", "services"], timeout=timeout)
+    except AdbError:
+        return targets
+    if rc != 0:
+        return targets
+    for line in out.decode("utf-8", "replace").splitlines():
+        if "_adb" not in line:
+            continue
+        m = _MDNS_ENDPOINT_RE.search(line)
+        if not m:
+            continue
+        ep = m.group(1)
+        ip_part = ep.partition(":")[0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_part)
+        except ValueError:
+            continue
+        if ip_obj.is_loopback or ip_obj.is_link_local:
+            continue
+        if ep not in seen:
+            seen.add(ep)
+            targets.append(ep)
+    return targets
+
+
+async def enable_tcpip(serial: str, port: int = 5555) -> str:
+    """对已连接设备开启 TCP/IP ADB 监听（通常用于 USB 设备转无线调试）。"""
+    out = await _run_ok(["tcpip", str(int(port))], device=serial, timeout=10)
+    return out.decode("utf-8", "replace").strip()
+
+
+def _expand_cidr_hosts(cidr_spec: str, max_hosts_per_net: int = 1024) -> list[str]:
+    hosts: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[\s,;]+", cidr_spec.strip()):
+        if not part:
+            continue
+        net = ipaddress.ip_network(part, strict=False)
+        if net.num_addresses > max_hosts_per_net:
+            net = ipaddress.ip_network(f"{net.network_address}/24", strict=False)
+        net_hosts = [str(net.network_address)] if net.num_addresses == 1 else [str(h) for h in net.hosts()]
+        for h in net_hosts[:max_hosts_per_net]:
+            if h not in seen:
+                seen.add(h)
+                hosts.append(h)
+    return hosts
+
+
+async def scan_lan(
+    cidr: Optional[str] = None,
+    port: int = 5555,
+    include_mdns: bool = True,
+) -> list[str]:
+    """扫描局域网开启 adb over TCP 的设备并尝试连接。
+
+    当 cidr 为空或 "auto" 时，自动检测本机所有激活私有局域网 /24 网段，
+    并附带检测 `adb mdns services` 中的无线调试端点。
+    """
+    is_auto = not cidr or str(cidr).strip().lower() == "auto"
+    target_cidr = ",".join(detect_local_cidrs()) if is_auto else str(cidr).strip()
+    hosts = _expand_cidr_hosts(target_cidr)
+    bus.info(f"扫描局域网 ADB ({target_cidr}, port={port}, {len(hosts)} hosts)")
+
+    sem = asyncio.Semaphore(128)
 
     async def probe(ip: str) -> Optional[str]:
         try:
             async with sem:
                 fut = asyncio.open_connection(ip, port)
-                reader, writer = await asyncio.wait_for(fut, timeout=0.4)
+                _reader, writer = await asyncio.wait_for(fut, timeout=0.35)
                 writer.close()
                 with contextlib.suppress(Exception):
                     await writer.wait_closed()
@@ -136,10 +271,31 @@ async def scan_lan(cidr: str = "192.168.1.0/24", port: int = 5555) -> list[str]:
             return None
 
     results = await asyncio.gather(*(probe(ip) for ip in hosts))
-    found = [ip for ip in results if ip]
-    for ip in found:
+    found_ips = [ip for ip in results if ip]
+    found: list[str] = []
+    seen_found: set[str] = set()
+
+    for ip in found_ips:
+        ep = f"{ip}:{port}"
         with contextlib.suppress(AdbError):
-            await connect(f"{ip}:{port}")
+            await connect(ep)
+        label = ip if port == 5555 else ep
+        if label not in seen_found:
+            seen_found.add(label)
+            found.append(label)
+
+    if include_mdns:
+        for ep in await discover_mdns_targets():
+            ip_part, _, p_part = ep.partition(":")
+            label = ip_part if p_part == str(port) and port == 5555 else ep
+            if label in seen_found:
+                continue
+            with contextlib.suppress(AdbError):
+                out = await connect(ep)
+                if "connected" in out.lower():
+                    seen_found.add(label)
+                    found.append(label)
+
     return found
 
 

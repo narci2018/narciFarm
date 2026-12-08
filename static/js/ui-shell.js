@@ -299,7 +299,8 @@
       cmds.push(
         { title: '刷新设备列表', kind: '动作', search: 'refresh devices 刷新', run: () => document.getElementById('btn-refresh')?.click() },
         { title: '扫描局域网 ADB', kind: '动作', search: 'scan lan 扫描', run: () => document.getElementById('btn-scan')?.click() },
-        { title: '切换深色 / 浅色主题', kind: '动作', search: 'theme dark light 主题', run: () => document.getElementById('btn-theme')?.click() }
+        { title: '局域网扫描网段与无线直连设置', kind: '动作', search: 'lan cidr wifi tcpip connect 网段 直连', run: () => document.getElementById('btn-scan-opts')?.click() },
+        { title: '切换深色 / 浅白主题', kind: '动作', search: 'theme dark light 主题 浅白', run: () => document.getElementById('btn-theme')?.click() }
       );
       return cmds;
     }
@@ -463,12 +464,148 @@
     }
   }
 
+  // 7) LAN Scan Options & Direct Wi-Fi Connect Modal
+  function bindLanScanModal() {
+    const trigger = document.getElementById('btn-scan-opts');
+    const modal = document.getElementById('lan-scan-modal');
+    if (!trigger || !modal) return;
+
+    const chipsEl = document.getElementById('lan-detected-chips');
+    const cidrInp = document.getElementById('lan-cidr-input');
+    const portInp = document.getElementById('lan-port-input');
+    const directInp = document.getElementById('lan-direct-addr');
+    const usbSel = document.getElementById('lan-usb-select');
+    const usbBtn = document.getElementById('lan-usb-tcpip');
+    const resBox = document.getElementById('lan-modal-result');
+    const scanBtn = document.getElementById('lan-scan-go');
+    const directBtn = document.getElementById('lan-direct-go');
+
+    function showResult(msg) {
+      if (!resBox) return;
+      resBox.textContent = msg;
+      resBox.classList.remove('hidden');
+    }
+
+    async function refreshModalData() {
+      try {
+        const info = await API.get('/api/devices/lan_info');
+        if (chipsEl) {
+          chipsEl.innerHTML = '';
+          (info.cidrs || []).forEach((c) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'lan-chip';
+            b.textContent = c;
+            b.title = '点击填入此网段';
+            b.onclick = () => { if (cidrInp) cidrInp.value = c; };
+            chipsEl.appendChild(b);
+          });
+          const autoChip = document.createElement('button');
+          autoChip.type = 'button';
+          autoChip.className = 'lan-chip';
+          autoChip.textContent = 'auto (全部)';
+          autoChip.onclick = () => { if (cidrInp) cidrInp.value = 'auto'; };
+          chipsEl.appendChild(autoChip);
+        }
+      } catch (_e) {}
+
+      try {
+        const devs = await API.get('/api/devices');
+        const usbDevs = (Array.isArray(devs) ? devs : []).filter((d) => d.state === 'device' && !String(d.serial).includes(':'));
+        if (usbSel) {
+          usbSel.innerHTML = usbDevs.length
+            ? usbDevs.map((d) => `<option value="${d.serial}">${d.serial}${d.model ? ' · ' + d.model : ''}</option>`).join('')
+            : '<option value="">当前无已连接的 USB 设备</option>';
+          usbSel.disabled = usbDevs.length === 0;
+        }
+        if (usbBtn) usbBtn.disabled = usbDevs.length === 0;
+      } catch (_e) {}
+    }
+
+    function open() {
+      modal.classList.remove('hidden');
+      if (resBox) resBox.classList.add('hidden');
+      refreshModalData();
+    }
+
+    function close() {
+      modal.classList.add('hidden');
+    }
+
+    trigger.onclick = open;
+    document.getElementById('lan-modal-close')?.addEventListener('click', close);
+    modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !modal.classList.contains('hidden')) close();
+    });
+
+    if (scanBtn) {
+      scanBtn.onclick = async () => {
+        const cidr = (cidrInp ? cidrInp.value : 'auto').trim() || 'auto';
+        const port = Math.max(1, Math.min(65535, Number(portInp ? portInp.value : 5555) || 5555));
+        scanBtn.disabled = true;
+        scanBtn.textContent = '扫描中...';
+        try {
+          const r = await API.post('/api/devices/scan_lan', { cidr, port });
+          const cidrsLabel = Array.isArray(r.cidrs) ? r.cidrs.join(', ') : cidr;
+          const found = r.found || [];
+          showResult(`已扫描网段 [${cidrsLabel}] 端口 ${r.port || port}：发现 ${found.length} 台 ${found.join(', ') || '(无)'}`);
+          if (typeof toast === 'function') {
+            toast(`扫描完成 (${cidrsLabel})：发现 ${found.length} 台`, found.length ? 'ok' : 'info', 5000);
+          }
+          if (typeof refreshDevices === 'function') refreshDevices(true);
+        } catch (e) {
+          showResult(`扫描失败: ${e.message || e}`);
+        } finally {
+          scanBtn.disabled = false;
+          scanBtn.textContent = '开始扫描';
+        }
+      };
+    }
+
+    if (directBtn) {
+      directBtn.onclick = async () => {
+        const addr = (directInp ? directInp.value : '').trim();
+        if (!addr) { showResult('请输入目标设备 IP:端口'); return; }
+        directBtn.disabled = true;
+        try {
+          const r = await API.post('/api/devices/connect', { serial: addr });
+          showResult(r.out || (r.ok ? `已连接 ${r.serial}` : '连接失败'));
+          if (typeof toast === 'function') toast(r.out || '连接完成', r.ok ? 'ok' : 'warn');
+          if (r.ok && typeof refreshDevices === 'function') refreshDevices(true);
+        } catch (e) {
+          showResult(`直连失败: ${e.message || e}`);
+        } finally {
+          directBtn.disabled = false;
+        }
+      };
+    }
+
+    if (usbBtn) {
+      usbBtn.onclick = async () => {
+        const serial = usbSel ? usbSel.value : '';
+        if (!serial) return;
+        usbBtn.disabled = true;
+        try {
+          const r = await API.post(`/api/devices/${encodeURIComponent(serial)}/tcpip`, { port: 5555 });
+          showResult(`${serial} 已启用 tcpip 5555: ${r.out || 'OK'}。拔掉 USB 后点击“开始扫描”即可发现。`);
+          if (typeof toast === 'function') toast(`已为 ${serial} 开启 5555 无线调试`, 'ok');
+        } catch (e) {
+          showResult(`启用失败: ${e.message || e}`);
+        } finally {
+          usbBtn.disabled = false;
+        }
+      };
+    }
+  }
+
   document.addEventListener('DOMContentLoaded', () => {
     installSvgObservers();
     bindShellControls();
     bindSubTabs();
     bindPopoutButton();
     bindCommandPalette();
+    bindLanScanModal();
     initDesktopBridge();
   });
 })();
