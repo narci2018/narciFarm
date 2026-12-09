@@ -37,6 +37,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLogs: TextView
 
     private val logLines = ArrayDeque<String>(60)
+    private var wizardActive = false
 
     private val qrLauncher = registerForActivityResult(ScanContract()) { res ->
         val raw = res?.contents ?: return@registerForActivityResult
@@ -113,16 +114,29 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btn_perm_a11y).setOnClickListener {
+            wizardActive = false
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
 
+        findViewById<Button>(R.id.btn_perm_app_details).setOnClickListener {
+            wizardActive = false
+            openAppDetailsSettings()
+        }
+
         findViewById<Button>(R.id.btn_perm_proj).setOnClickListener {
+            wizardActive = false
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             projLauncher.launch(mpm.createScreenCaptureIntent())
         }
 
         findViewById<Button>(R.id.btn_perm_bat).setOnClickListener {
+            wizardActive = false
             openBatterySettings()
+        }
+
+        findViewById<Button>(R.id.btn_perm_wizard).setOnClickListener {
+            wizardActive = true
+            runPermissionWizard()
         }
 
         btnConnectToggle.setOnClickListener {
@@ -174,11 +188,53 @@ class MainActivity : AppCompatActivity() {
         }
         refreshPermissions()
         updateConnectionUi(AgentForegroundService.currentState)
+        if (wizardActive) {
+            window.decorView.postDelayed({
+                if (wizardActive) runPermissionWizard()
+            }, 350)
+        }
     }
 
     override fun onPause() {
         super.onPause()
         try { unregisterReceiver(statusReceiver) } catch (_: Throwable) {}
+    }
+
+    private fun openAppDetailsSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+            })
+        } catch (_: Throwable) {}
+    }
+
+    private fun runPermissionWizard() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+            appendLog("[wizard] 第 1 步: 请求后台保活白名单")
+            openBatterySettings()
+            return
+        }
+        if (!AgentForegroundService.projectionGranted) {
+            appendLog("[wizard] 第 2 步: 请求实时投屏授权")
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            projLauncher.launch(mpm.createScreenCaptureIntent())
+            return
+        }
+        if (!NarciAccessibilityService.isRunning()) {
+            wizardActive = false
+            appendLog("[wizard] 第 3 步: 请开启「narciFarm 远控代理」无障碍开关")
+            Toast.makeText(
+                this,
+                "请开启「narciFarm 远控代理」无障碍；若置灰请先点“受限设置”右上角允许",
+                Toast.LENGTH_LONG
+            ).show()
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            return
+        }
+        wizardActive = false
+        appendLog("[wizard] 三项权限已全部就绪")
+        Toast.makeText(this, "三项权限已全部就绪", Toast.LENGTH_SHORT).show()
     }
 
     @SuppressLint("BatteryLife")

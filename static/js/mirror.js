@@ -140,6 +140,7 @@ class Mirror {
     this.canvas = canvas;
     this.stage = canvas.parentElement;
     this.ctx = canvas.getContext('2d');
+    if (this.ctx) this.ctx.clearRect(0, 0, canvas.width, canvas.height);
     this.opts = opts;
     this.ws = null;
     this.decoder = null;
@@ -541,7 +542,9 @@ class SnapshotMirror {
     const tick = async () => {
       if (this.closed) return;
       try {
-        const url = `/api/devices/${encodeURIComponent(this.serial)}/screenshot.png?t=${Date.now()}`;
+        const tok = (typeof AuthToken !== 'undefined' && AuthToken.get())
+          ? `&token=${encodeURIComponent(AuthToken.get())}` : '';
+        const url = `/api/devices/${encodeURIComponent(this.serial)}/screenshot.png?t=${Date.now()}${tok}`;
         await new Promise((res, rej) => { this.img.onload = res; this.img.onerror = rej; this.img.src = url; });
         const cv = this.canvas;
         cv.width = this.img.naturalWidth || cv.width;

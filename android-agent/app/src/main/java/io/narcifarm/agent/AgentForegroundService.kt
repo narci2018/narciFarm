@@ -89,7 +89,11 @@ class AgentForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                streamer?.stop()
+                streamer?.releaseAll()
+                streamer = null
+                mediaProjection?.stop()
+                mediaProjection = null
+                projectionGranted = false
                 wsClient?.disconnect()
                 pushLog("[agent] 用户断开控制连接")
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -102,6 +106,8 @@ class AgentForegroundService : Service() {
                 val data = getParcelableIntentExtra(intent, EXTRA_PROJ_DATA)
                 if (code == Activity.RESULT_OK && data != null) {
                     try {
+                        streamer?.releaseAll()
+                        streamer = null
                         mediaProjection?.stop()
                         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                         mediaProjection = mpm.getMediaProjection(code, data)
@@ -109,7 +115,7 @@ class AgentForegroundService : Service() {
                         mediaProjection?.registerCallback(object : MediaProjection.Callback() {
                             override fun onStop() {
                                 projectionGranted = false
-                                streamer?.stop()
+                                streamer?.releaseAll()
                                 streamer = null
                                 mediaProjection = null
                                 pushLog("[stream] 系统录屏授权已停止")
@@ -365,8 +371,11 @@ class AgentForegroundService : Service() {
 
     override fun onDestroy() {
         hbExecutor.shutdownNow()
-        streamer?.stop()
+        streamer?.releaseAll()
+        streamer = null
         mediaProjection?.stop()
+        mediaProjection = null
+        projectionGranted = false
         wsClient?.shutdown()
         super.onDestroy()
     }

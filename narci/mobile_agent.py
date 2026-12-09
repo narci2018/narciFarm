@@ -196,6 +196,7 @@ class MobileSession:
         self._subscribers.discard(q)
         if not self._subscribers and self._stream_active:
             self._stream_active = False
+            self.codec_config = None
             if not self.closed:
                 with contextlib.suppress(Exception):
                     await self.call("stop_stream", {}, timeout=4.0)
