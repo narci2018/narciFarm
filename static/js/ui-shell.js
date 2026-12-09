@@ -109,6 +109,18 @@
           }
           const cb = li.querySelector('.device-cb');
           const serial = cb ? cb.value : '';
+          if (serial && serial.startsWith('apk:') && !li.querySelector('.apk-badge')) {
+            const badge = document.createElement('span');
+            badge.className = 'apk-badge';
+            badge.title = '免 ADB 伴侣 APK 接入';
+            badge.textContent = 'APK';
+            const anchor = li.querySelector('.dserial') || li.querySelector('.dmeta') || cb;
+            if (anchor && anchor.parentNode) {
+              anchor.parentNode.insertBefore(badge, anchor.nextSibling);
+            } else {
+              li.appendChild(badge);
+            }
+          }
           if (serial && !li.querySelector('.btn-del-dev')) {
             const delBtn = document.createElement('button');
             delBtn.type = 'button';
@@ -377,6 +389,7 @@
         { title: '局域网扫描网段与无线直连设置', kind: '动作', search: 'lan cidr wifi tcpip connect 网段 直连', run: () => document.getElementById('btn-scan-opts')?.click() },
         { title: 'USB 一键转 Wi-Fi 无线调试', kind: '动作', search: 'usb wifi tcpip 无线', run: () => window.__openLanScanTab?.('usb') },
         { title: 'Android 11+ 无线调试配对码配对', kind: '动作', search: 'pair wireless 无线 配对', run: () => window.__openLanScanTab?.('pair') },
+        { title: '免 ADB 伴侣 APK 扫码接入', kind: '动作', search: 'apk companion qr mobile 无障碍 免adb 小米 扫码', run: () => window.__openLanScanTab?.('apk') },
         { title: '清理离线与无效设备记录', kind: '动作', search: 'prune clean offline delete 清理 离线 移除', run: () => document.getElementById('fleet-prune-offline')?.click() },
         { title: '切换深色 / 浅白主题', kind: '动作', search: 'theme dark light 主题 浅白', run: () => document.getElementById('btn-theme')?.click() }
       );
@@ -563,18 +576,48 @@
     const pairCodeInp = document.getElementById('pair-code');
     const pairConnPortInp = document.getElementById('pair-connect-port');
     const pairGoBtn = document.getElementById('lan-pair-go');
+    const apkUrlSel = document.getElementById('apk-url-select');
+    const apkTokenInp = document.getElementById('apk-token-val');
+    const apkCopyBtn = document.getElementById('apk-copy-uri');
+    const apkRotateBtn = document.getElementById('apk-rotate-token');
+    const apkQrBox = document.getElementById('apk-qr-box');
+    const apkDlLink = document.getElementById('apk-download-link');
+    const apkConnList = document.getElementById('apk-connected-list');
     const resBox = document.getElementById('lan-modal-result');
     const scanBtn = document.getElementById('lan-scan-go');
     const directBtn = document.getElementById('lan-direct-go');
 
     function setLanTab(name) {
-      const target = name === 'usb' || name === 'pair' ? name : 'scan';
+      const target = name === 'usb' || name === 'pair' || name === 'apk' ? name : 'scan';
       modal.querySelectorAll('.lan-tab[data-lantab]').forEach((btn) => {
         btn.classList.toggle('active', btn.dataset.lantab === target);
       });
       modal.querySelectorAll('.lan-pane[data-lanpane]').forEach((pane) => {
         pane.classList.toggle('hidden', pane.dataset.lanpane !== target);
       });
+    }
+
+    function buildApkConnectUri() {
+      const url = (apkUrlSel ? apkUrlSel.value : '').trim();
+      const token = (apkTokenInp ? apkTokenInp.value : '').trim();
+      if (!url || !token) return '';
+      return `narcifarm://connect?url=${encodeURIComponent(url)}&token=${encodeURIComponent(token)}`;
+    }
+
+    function renderApkQr() {
+      if (!apkQrBox) return;
+      const uri = buildApkConnectUri();
+      if (!uri) {
+        apkQrBox.textContent = '暂无可用接入地址';
+        return;
+      }
+      if (typeof window.renderQrSvg === 'function') {
+        try {
+          apkQrBox.innerHTML = window.renderQrSvg(uri, 168);
+          return;
+        } catch (_e) {}
+      }
+      apkQrBox.textContent = uri;
     }
 
     modal.querySelectorAll('.lan-tab[data-lantab]').forEach((btn) => {
@@ -631,6 +674,31 @@
         }
         if (usbBtn) usbBtn.disabled = usbDevs.length === 0;
         if (usbToWifiBtn) usbToWifiBtn.disabled = usbDevs.length === 0;
+      } catch (_e) {}
+
+      try {
+        const mInfo = await API.get('/api/mobile/connect_info');
+        if (apkUrlSel) {
+          const prevUrl = apkUrlSel.value;
+          const urls = Array.isArray(mInfo.urls) ? mInfo.urls : [];
+          apkUrlSel.innerHTML = '';
+          urls.forEach((u) => {
+            const opt = document.createElement('option');
+            opt.value = u;
+            opt.textContent = u;
+            apkUrlSel.appendChild(opt);
+          });
+          if (prevUrl && urls.includes(prevUrl)) apkUrlSel.value = prevUrl;
+        }
+        if (apkTokenInp) apkTokenInp.value = mInfo.token || '';
+        if (apkDlLink && mInfo.apk_release_url) apkDlLink.href = mInfo.apk_release_url;
+        if (apkConnList) {
+          const conn = Array.isArray(mInfo.connected) ? mInfo.connected : [];
+          apkConnList.textContent = conn.length
+            ? `当前在线 APK 节点 (${conn.length}): ` + conn.map((c) => `${c.model || c.serial} (${c.serial})`).join(', ')
+            : '当前暂无在线 APK 设备节点';
+        }
+        renderApkQr();
       } catch (_e) {}
     }
 
@@ -791,6 +859,50 @@
         } finally {
           pairGoBtn.disabled = false;
           pairGoBtn.textContent = '配对并自动连接';
+        }
+      };
+    }
+
+    if (apkUrlSel) {
+      apkUrlSel.onchange = renderApkQr;
+    }
+
+    if (apkCopyBtn) {
+      apkCopyBtn.onclick = async () => {
+        const uri = buildApkConnectUri();
+        if (!uri) { showResult('暂无可用接入链接'); return; }
+        try {
+          await navigator.clipboard.writeText(uri);
+          showResult(`已复制接入链接: ${uri}`);
+          if (typeof toast === 'function') toast('已复制伴侣 APK 接入链接', 'ok');
+        } catch (_e) {
+          showResult(uri);
+        }
+      };
+    }
+
+    if (apkRotateBtn) {
+      apkRotateBtn.onclick = async () => {
+        if (typeof showConfirm === 'function') {
+          const ok = await showConfirm({
+            title: '重置配对口令',
+            message: '重置后旧二维码将失效，新手机需使用新二维码或口令接入，是否继续？',
+            okText: '确认重置',
+            danger: true,
+          });
+          if (!ok) return;
+        }
+        apkRotateBtn.disabled = true;
+        try {
+          const r = await API.post('/api/mobile/rotate_token', {});
+          if (apkTokenInp) apkTokenInp.value = r.token || '';
+          renderApkQr();
+          showResult(`已生成新配对口令: ${r.token}`);
+          if (typeof toast === 'function') toast('配对口令已重置', 'ok');
+        } catch (e) {
+          showResult(`重置口令失败: ${e.message || e}`);
+        } finally {
+          apkRotateBtn.disabled = false;
         }
       };
     }

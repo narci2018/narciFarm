@@ -21,6 +21,7 @@ from .config import (CAPTURES_DIR, DATA_DIR, DEVICE_REFRESH_INTERVAL, HOST,
                      MAX_FPS, MAX_SIZE, PORT, PUBLISH_TEMPLATES_DIR,
                      SNAPSHOT_INTERVAL, STATIC_DIR, UPLOADS_DIR, VIDEO_BITRATE)
 from .events import bus
+from .mobile_agent import mobile_hub
 from .scrcpy_client import ScrcpyClient, ScrcpyClientError, ensure_jar_pushed, hub
 from .scrcpy_protocol import encode_set_clipboard, encode_set_display_power
 
@@ -106,7 +107,8 @@ async def refresh_devices() -> int:
         else:
             db.touch_device(serial)
         if d["state"] == "device":
-            asyncio.create_task(ensure_jar_pushed(serial))  # 预推送(幂等)，打开投屏即免 push
+            if not mobile_hub.is_mobile(serial):
+                asyncio.create_task(ensure_jar_pushed(serial))  # 预推送(幂等)，打开投屏即免 push
             if time.time() - _info_fetch_at.get(serial, 0) > 300:
                 try:
                     info = await adb.get_build_info(serial)
@@ -170,11 +172,17 @@ async def refresh_devices() -> int:
 
 
 async def _remove_device(serial: str) -> bool:
+    if mobile_hub.is_mobile(serial):
+        sess = mobile_hub.get(serial)
+        if sess is not None:
+            mobile_hub.unregister(serial, sess)
+            with suppress(Exception):
+                await sess.ws.close()
     client = hub.get(serial)
     if client is not None:
         with suppress(Exception):
             await client.stop("设备已移除")
-    if ":" in serial:
+    if ":" in serial and not mobile_hub.is_mobile(serial):
         with suppress(Exception):
             await adb.disconnect(serial)
     for cache in (_wm_size_cache, _info_fetch_at, _wifi_retry_at, _usb_wifi_tried_at, _usb_wifi_map):
@@ -318,6 +326,85 @@ async def api_devices(refresh: bool = False, request: Request = None):
         d["booked"] = bool(b)
         d["booked_by_me"] = bool(b and b["user_id"] == user["id"]) if user else False
     return out
+
+
+@app.get("/api/mobile/connect_info")
+async def api_mobile_connect_info(request: Request):
+    port = request.url.port or PORT
+    raw_ips = [
+        ip for ip in adb.get_local_ipv4s()
+        if not ip.startswith("127.") and not ip.startswith("169.254.")
+    ]
+    # 主路由 192.168.* 优先，其次 10.* / 172.*
+    raw_ips.sort(key=lambda ip: (0 if ip.startswith("192.168.") else 1, ip))
+    urls = [f"http://{ip}:{port}" for ip in raw_ips] or [f"http://127.0.0.1:{port}"]
+    return {
+        "token": mobile_hub.get_token(),
+        "urls": urls,
+        "ws_path": "/ws/mobile-agent",
+        "connected": [s.to_dict() for s in mobile_hub.sessions()],
+        "apk_release_url": "https://github.com/narci2018/narciFarm/actions/workflows/android-agent.yml",
+    }
+
+
+@app.post("/api/mobile/rotate_token")
+async def api_mobile_rotate_token():
+    return {"ok": True, "token": mobile_hub.rotate_token()}
+
+
+@app.websocket("/ws/mobile-agent")
+async def ws_mobile_agent(ws: WebSocket):
+    await ws.accept()
+    token = ws.query_params.get("token", "").strip()
+    if not token or token != mobile_hub.get_token():
+        with suppress(Exception):
+            await ws.send_json({"type": "error", "msg": "配对密钥无效"})
+            await ws.close(code=4401)
+        return
+
+    sess = None
+    try:
+        raw_hello = await asyncio.wait_for(ws.receive_text(), timeout=10.0)
+        hello = json.loads(raw_hello)
+        if not isinstance(hello, dict):
+            raise ValueError("hello 必须为 JSON 对象")
+        sess = mobile_hub.register(ws, hello)
+        db.upsert_device(
+            sess.serial,
+            model=sess.model,
+            android_version=sess.android_version,
+            sdk=sess.sdk,
+            width=sess.width,
+            height=sess.height,
+        )
+        await ws.send_json({"type": "welcome", "serial": sess.serial})
+
+        while True:
+            msg = await ws.receive()
+            if msg["type"] == "websocket.disconnect":
+                break
+            bdata = msg.get("bytes")
+            if bdata:
+                sess.on_binary(bdata)
+                continue
+            tdata = msg.get("text")
+            if not tdata:
+                continue
+            with suppress(json.JSONDecodeError):
+                payload = json.loads(tdata)
+                mtype = payload.get("type")
+                if mtype == "resp":
+                    sess.resolve(payload)
+                elif mtype == "ping":
+                    sess.update_meta(payload)
+                    await ws.send_json({"type": "pong", "ts": time.time()})
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        bus.warn(f"伴侣 APK WebSocket 断开: {type(e).__name__}: {e}")
+    finally:
+        if sess is not None:
+            mobile_hub.unregister(sess.serial, sess)
 
 
 @app.get("/api/devices/lan_info")
@@ -1275,6 +1362,57 @@ async def ws_mirror(ws: WebSocket, serial: str):
             await _proxy_mirror(ws, serial, db.agent_of(serial), ws.query_params.get("quality", "medium"))
         finally:
             db.end_usage_session(usage_id)
+        return
+    # 免开发者模式伴侣 APK 设备: 订阅反向 WS 推送的 H.264 视频流
+    if mobile_hub.is_mobile(serial):
+        sess = mobile_hub.get(serial)
+        if sess is None:
+            await ws.send_json({"type": "error", "msg": "伴侣 APK 设备未在线"})
+            await ws.close()
+            db.end_usage_session(usage_id)
+            return
+        quality = ws.query_params.get("quality", "medium")
+        try:
+            queue = await sess.subscribe(quality)
+        except Exception as e:
+            bus.error(f"[{serial}] 伴侣 APK 投屏启动失败: {e}")
+            with suppress(Exception):
+                await ws.send_json({"type": "error", "msg": str(e)})
+            await ws.close()
+            db.end_usage_session(usage_id)
+            return
+        writer_task = asyncio.create_task(_mirror_writer(ws, queue))
+        if sess.width:
+            await ws.send_json({"type": "session", "width": sess.width, "height": sess.height})
+        await ws.send_json({"type": "device", "name": sess.model, "fps": round(sess.fps(), 1)})
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg["type"] == "websocket.disconnect":
+                    break
+                text = msg.get("text")
+                if not text:
+                    continue
+                with suppress(json.JSONDecodeError):
+                    data = json.loads(text)
+                    act = data.get("action")
+                    if act == "stats":
+                        await ws.send_json({
+                            "type": "stats",
+                            "fps": round(sess.fps(), 1),
+                            "frames": 0,
+                            "width": sess.width,
+                            "height": sess.height,
+                        })
+                    elif act in ("tap", "swipe", "text", "key"):
+                        _booking_guard(serial, user)
+                        await _input_action(serial, act, data)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            db.end_usage_session(usage_id)
+            await sess.unsubscribe(queue)
+            writer_task.cancel()
         return
     control = ws.query_params.get("control", "1") != "0"
     quality = ws.query_params.get("quality", "medium")

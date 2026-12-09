@@ -204,14 +204,14 @@ function spawnBackend(port) {
     env.NARCI_CAPTURES_DIR = capturesDir;
     env.NARCI_REPORTS_DIR = reportsDir;
     cmd = bundledExe;
-    args = ['--host', '127.0.0.1', '--port', String(port), '--no-browser', '--no-tray'];
+    args = ['--host', '0.0.0.0', '--port', String(port), '--no-browser', '--no-tray'];
     cwd = path.dirname(bundledExe);
   } else {
     const isWin = process.platform === 'win32';
     cmd = isWin ? 'py' : 'python3';
     args = isWin
-      ? ['-3', '-m', 'uvicorn', 'narci.main:app', '--host', '127.0.0.1', '--port', String(port)]
-      : ['-m', 'uvicorn', 'narci.main:app', '--host', '127.0.0.1', '--port', String(port)];
+      ? ['-3', '-m', 'uvicorn', 'narci.main:app', '--host', '0.0.0.0', '--port', String(port)]
+      : ['-m', 'uvicorn', 'narci.main:app', '--host', '0.0.0.0', '--port', String(port)];
     cwd = REPO_ROOT;
   }
 
@@ -224,7 +224,7 @@ function spawnBackend(port) {
     sendLog(`[desktop] 进程启动错误 (${cmd}): ${err.message}`);
     if (cmd === 'py') {
       sendLog('[desktop] 尝试回退 python 命令...');
-      backendProc = spawn('python', ['-m', 'uvicorn', 'narci.main:app', '--host', '127.0.0.1', '--port', String(port)], {
+      backendProc = spawn('python', ['-m', 'uvicorn', 'narci.main:app', '--host', '0.0.0.0', '--port', String(port)], {
         cwd: REPO_ROOT,
         windowsHide: true,
         env,

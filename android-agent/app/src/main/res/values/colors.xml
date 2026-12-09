@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="obsidian_bg">#0B0E11</color>
+    <color name="surface_1">#11161C</color>
+    <color name="surface_2">#171D25</color>
+    <color name="surface_3">#1E2630</color>
+    <color name="border_hairline">#2694A3B8</color>
+    <color name="ink_primary">#F1F5F9</color>
+    <color name="ink_muted">#8B98A9</color>
+    <color name="accent_teal">#18A999</color>
+    <color name="accent_ink">#061A18</color>
+    <color name="status_ok">#22C55E</color>
+    <color name="status_warn">#EAB308</color>
+    <color name="status_bad">#EF4444</color>
+</resources>

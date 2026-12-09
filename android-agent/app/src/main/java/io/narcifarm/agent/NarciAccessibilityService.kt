@@ -1,0 +1,256 @@
+package io.narcifarm.agent
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.graphics.Rect
+import android.media.AudioManager
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.view.Display
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+class NarciAccessibilityService : AccessibilityService() {
+
+    companion object {
+        @Volatile
+        var instance: NarciAccessibilityService? = null
+            private set
+
+        fun isRunning(): Boolean = instance != null
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // 按需实时抓取窗口，不在热回调做重操作
+    }
+
+    override fun onInterrupt() {
+        instance = null
+    }
+
+    override fun onDestroy() {
+        instance = null
+        super.onDestroy()
+    }
+
+    fun performTap(x: Float, y: Float): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
+        return dispatchSync(GestureDescription.Builder().addStroke(stroke).build(), 1500)
+    }
+
+    fun performSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean {
+        val path = Path().apply {
+            moveTo(x1, y1)
+            lineTo(x2, y2)
+        }
+        val dur = durationMs.coerceIn(50L, 5000L)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
+        return dispatchSync(GestureDescription.Builder().addStroke(stroke).build(), dur + 1500)
+    }
+
+    private fun dispatchSync(gesture: GestureDescription, timeoutMs: Long): Boolean {
+        val latch = CountDownLatch(1)
+        var ok = false
+        val started = dispatchGesture(gesture, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                ok = true
+                latch.countDown()
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                ok = false
+                latch.countDown()
+            }
+        }, null)
+        if (!started) return false
+        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        return ok
+    }
+
+    fun performText(text: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val target = findFocusedEditable(root) ?: findFirstEditable(root) ?: return false
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            return true
+        }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("narci", text))
+        return target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+    }
+
+    private fun findFocusedEditable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && focused.isEditable) return focused
+        return null
+    }
+
+    private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isEditable && node.isFocusable) return node
+        for (i in 0 until node.childCount) {
+            val hit = findFirstEditable(node.getChild(i))
+            if (hit != null) return hit
+        }
+        return null
+    }
+
+    fun performKey(keycode: Int): Boolean {
+        return when (keycode) {
+            3 -> performGlobalAction(GLOBAL_ACTION_HOME)
+            4 -> performGlobalAction(GLOBAL_ACTION_BACK)
+            187 -> performGlobalAction(GLOBAL_ACTION_RECENTS)
+            26 -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+                } else {
+                    false
+                }
+            }
+            24 -> {
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                am?.adjustVolume(AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                true
+            }
+            25 -> {
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                am?.adjustVolume(AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                true
+            }
+            224 -> wakeScreen()
+            else -> false
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun wakeScreen(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+        if (pm.isInteractive) return false
+        val wl = pm.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+            "narcifarm:wake"
+        )
+        wl.acquire(2000L)
+        if (wl.isHeld) wl.release()
+        return true
+    }
+
+    fun dumpHierarchyXml(): String {
+        val root = rootInActiveWindow ?: return ""
+        val sb = StringBuilder(4096)
+        sb.append("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\n")
+        sb.append("<hierarchy rotation=\"0\">\n")
+        writeNodeXml(root, sb, 0)
+        sb.append("</hierarchy>")
+        return sb.toString()
+    }
+
+    private fun writeNodeXml(node: AccessibilityNodeInfo?, sb: StringBuilder, index: Int) {
+        if (node == null) return
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        val bounds = "[${rect.left},${rect.top}][${rect.right},${rect.bottom}]"
+        val resId = node.viewIdResourceName ?: ""
+        val cls = node.className?.toString() ?: ""
+        val pkg = node.packageName?.toString() ?: ""
+        val text = node.text?.toString() ?: ""
+        val desc = node.contentDescription?.toString() ?: ""
+        val password = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.isPassword else false
+
+        sb.append("<node index=\"").append(index).append('"')
+            .append(" text=\"").append(escapeXml(text)).append('"')
+            .append(" resource-id=\"").append(escapeXml(resId)).append('"')
+            .append(" class=\"").append(escapeXml(cls)).append('"')
+            .append(" package=\"").append(escapeXml(pkg)).append('"')
+            .append(" content-desc=\"").append(escapeXml(desc)).append('"')
+            .append(" clickable=\"").append(node.isClickable).append('"')
+            .append(" enabled=\"").append(node.isEnabled).append('"')
+            .append(" checked=\"").append(node.isChecked).append('"')
+            .append(" selected=\"").append(node.isSelected).append('"')
+            .append(" focused=\"").append(node.isFocused).append('"')
+            .append(" focusable=\"").append(node.isFocusable).append('"')
+            .append(" scrollable=\"").append(node.isScrollable).append('"')
+            .append(" long-clickable=\"").append(node.isLongClickable).append('"')
+            .append(" password=\"").append(password).append('"')
+            .append(" bounds=\"").append(bounds).append('"')
+
+        val count = node.childCount
+        if (count == 0) {
+            sb.append(" />\n")
+        } else {
+            sb.append(">\n")
+            for (i in 0 until count) {
+                writeNodeXml(node.getChild(i), sb, i)
+            }
+            sb.append("</node>\n")
+        }
+    }
+
+    private fun escapeXml(s: String): String {
+        val out = StringBuilder(s.length)
+        for (ch in s) {
+            when (ch) {
+                '&' -> out.append("&amp;")
+                '<' -> out.append("&lt;")
+                '>' -> out.append("&gt;")
+                '"' -> out.append("&quot;")
+                '\'' -> out.append("&apos;")
+                '\n', '\r' -> out.append(' ')
+                else -> if (ch.code >= 0x20) out.append(ch)
+            }
+        }
+        return out.toString()
+    }
+
+    fun takeScreenshotPng(): ByteArray? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val latch = CountDownLatch(1)
+        var png: ByteArray? = null
+        takeScreenshot(
+            Display.DEFAULT_DISPLAY,
+            mainExecutor,
+            object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    try {
+                        val hw = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
+                        if (hw != null) {
+                            val sw = hw.copy(Bitmap.Config.ARGB_8888, false)
+                            val baos = ByteArrayOutputStream()
+                            sw.compress(Bitmap.CompressFormat.PNG, 92, baos)
+                            png = baos.toByteArray()
+                            sw.recycle()
+                            hw.recycle()
+                        }
+                        screenshot.hardwareBuffer.close()
+                    } catch (_: Throwable) {
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    latch.countDown()
+                }
+            }
+        )
+        latch.await(6000, TimeUnit.MILLISECONDS)
+        return png
+    }
+}

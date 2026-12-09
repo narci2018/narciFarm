@@ -1247,6 +1247,7 @@
         <button type="button" class="lan-tab active" data-lantab="scan">局域网扫描 &amp; 直连</button>
         <button type="button" class="lan-tab" data-lantab="usb">USB 转 Wi-Fi</button>
         <button type="button" class="lan-tab" data-lantab="pair">Android 11+ 配对</button>
+        <button type="button" class="lan-tab" data-lantab="apk">免 ADB 伴侣 APK</button>
       </div>
 
       <div class="lan-pane" data-lanpane="scan">
@@ -1335,6 +1336,35 @@
         </div>
       </div>
 
+      <div class="lan-pane hidden" data-lanpane="apk">
+        <div class="hint">在小米、OPPO、vivo、华为等限制严苛的机型上安装 <b>narciFarmAgent.apk</b>，授予“无障碍服务”和可选“屏幕录制”权限即可主动反向连接控制端，全程无需开启开发者模式或 USB 调试。</div>
+        <div class="apk-qr-wrap" style="margin-top:12px">
+          <div>
+            <div id="apk-qr-box" class="apk-qr-box">正在生成二维码...</div>
+            <div id="apk-qr-caption" class="hint" style="margin-top:6px;text-align:center">在手机端打开 narciFarmAgent 点击扫码接入</div>
+          </div>
+          <div>
+            <div class="lan-section">
+              <label class="field-label" for="apk-url-select">中心服务局域网地址（手机需在同一 Wi-Fi）</label>
+              <select id="apk-url-select" class="mono"></select>
+            </div>
+            <div class="lan-section" style="margin-top:10px">
+              <label class="field-label" for="apk-token-val">接入配对口令 (Token)</label>
+              <div class="lan-row">
+                <input id="apk-token-val" class="mono" readonly>
+                <button id="apk-copy-uri" type="button" class="btn">复制接入链接</button>
+                <button id="apk-rotate-token" type="button" class="btn" title="重置并更换接入配对口令">重置</button>
+              </div>
+            </div>
+            <div class="lan-row" style="margin-top:10px;justify-content:space-between">
+              <a id="apk-download-link" class="hint" href="https://github.com/narci2018/narciFarm/actions/workflows/android-agent.yml" target="_blank" rel="noopener">获取最新 APK (GitHub Actions)</a>
+              <span class="hint">协议路径: <code class="mono">/ws/mobile-agent</code></span>
+            </div>
+          </div>
+        </div>
+        <div id="apk-connected-list" class="hint" style="margin-top:10px"></div>
+      </div>
+
       <div id="lan-modal-result" class="result-box hidden"></div>
     </div>
   </div>
@@ -1351,6 +1381,7 @@
 <script type="module" src="/static/js/analytics.js?v=060"></script>
 <script src="/static/js/mirror.js?v=060"></script>
 <script src="/static/js/scenario.js?v=060"></script>
+<script src="/static/js/qr-mini.js?v=060"></script>
 <script src="/static/js/app.js?v=060"></script>
 <script src="/static/js/ui-shell.js?v=060"></script>
 </body>

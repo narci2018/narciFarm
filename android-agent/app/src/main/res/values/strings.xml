@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">narciFarm Agent</string>
+    <string name="accessibility_service_label">narciFarm 远程控制服务</string>
+    <string name="accessibility_service_desc">允许 narciFarm 控制台在免开启开发者模式的前提下执行远程点击、滑动、输入与界面读取。</string>
+</resources>

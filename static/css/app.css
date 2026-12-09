@@ -1070,13 +1070,13 @@ body.is-electron #btn-theme { display: none; }
 .lan-row { display: flex; align-items: center; gap: 8px; }
 .lan-row input { flex: 1; }
 .lan-tabs {
-  display: inline-grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
+  display: inline-grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
   background: var(--surface-1); border: 1px solid var(--border);
   border-radius: var(--radius-md); padding: 3px; width: 100%;
 }
 .lan-tab {
   border: none; background: transparent; color: var(--ink-muted);
-  padding: 6px 10px; border-radius: 6px; font-size: 12px; font-weight: 500; cursor: pointer;
+  padding: 6px 8px; border-radius: 6px; font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap;
 }
 .lan-tab.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .lan-pair-grid { display: grid; grid-template-columns: 1fr 130px; gap: 8px; }
@@ -1084,6 +1084,22 @@ body.is-electron #btn-theme { display: none; }
 .lan-auto-card {
   display: flex; align-items: center; gap: 10px; padding: 10px 12px;
   background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius-md);
+}
+.apk-qr-wrap {
+  display: grid; grid-template-columns: 184px 1fr; gap: 14px; align-items: start;
+}
+.apk-qr-box {
+  width: 184px; min-height: 184px; padding: 8px; border-radius: 8px;
+  background: #ffffff; color: #0b0e11; border: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11.5px; text-align: center; word-break: break-all;
+}
+.apk-qr-box svg { display: block; width: 168px; height: 168px; }
+.apk-badge {
+  display: inline-flex; align-items: center; padding: 1px 5px; margin-left: 4px;
+  border-radius: 4px; font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+  background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(24,169,153,0.35);
+  flex-shrink: 0;
 }
 
 .toasts {

@@ -16,6 +16,7 @@ from typing import Optional
 
 from .config import ADB_PATH
 from .events import bus
+from .mobile_agent import MobileAgentError, mobile_hub
 
 # 无控制台 exe 中 spawn 控制台子进程(adb)会弹出黑窗，必须加 CREATE_NO_WINDOW
 CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -23,6 +24,13 @@ CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 class AdbError(Exception):
     pass
+
+
+async def _call_mobile(coro):
+    try:
+        return await coro
+    except MobileAgentError as e:
+        raise AdbError(str(e)) from e
 
 
 async def _run(args: list[str], timeout: float = 20, device: Optional[str] = None,
@@ -110,8 +118,15 @@ def parse_devices_list(text: str) -> list[dict]:
 
 
 async def list_devices() -> list[dict]:
-    out = await _run_ok(["devices", "-l"], timeout=10)
-    return parse_devices_list(_decode_bytes(out))
+    mobile_devs = mobile_hub.list_devices()
+    try:
+        out = await _run_ok(["devices", "-l"], timeout=10)
+        adb_devs = parse_devices_list(_decode_bytes(out))
+    except AdbError:
+        if mobile_devs:
+            return mobile_devs
+        raise
+    return adb_devs + mobile_devs
 
 
 async def connect(serial: str) -> str:
@@ -425,6 +440,8 @@ _WM_RE = re.compile(r"(?:Physical|Override) size:\s*(\d+)x(\d+)")
 
 
 async def get_screen_size(serial: str) -> tuple[int, int]:
+    if mobile_hub.is_mobile(serial):
+        return await _call_mobile(mobile_hub.get_screen_size(serial))
     out = await _run_ok(["shell", "wm", "size"], device=serial, timeout=10)
     text = out.decode("utf-8", "replace")
     sizes = _WM_RE.findall(text)
@@ -436,6 +453,8 @@ async def get_screen_size(serial: str) -> tuple[int, int]:
 
 
 async def get_build_info(serial: str) -> dict:
+    if mobile_hub.is_mobile(serial):
+        return await _call_mobile(mobile_hub.get_build_info(serial))
     rc, out, _ = await _run(
         ["shell", "getprop", "ro.build.version.release", "&", "getprop", "ro.build.version.sdk",
          "&", "getprop", "ro.product.model"],
@@ -457,6 +476,8 @@ async def get_build_info(serial: str) -> dict:
 
 
 async def get_battery(serial: str) -> dict:
+    if mobile_hub.is_mobile(serial):
+        return await _call_mobile(mobile_hub.get_battery(serial))
     out = await _run_ok(["shell", "dumpsys", "battery"], device=serial, timeout=10)
     text = out.decode("utf-8", "replace")
     level = re.search(r"level:\s*(\d+)", text)
@@ -486,10 +507,16 @@ def _escape_input_text(s: str) -> str:
 
 
 async def input_tap(serial: str, x: int, y: int) -> None:
+    if mobile_hub.is_mobile(serial):
+        await _call_mobile(mobile_hub.input_tap(serial, x, y))
+        return
     await _run_ok(["shell", f"input tap {int(x)} {int(y)}"], device=serial, timeout=15)
 
 
 async def input_swipe(serial: str, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> None:
+    if mobile_hub.is_mobile(serial):
+        await _call_mobile(mobile_hub.input_swipe(serial, x1, y1, x2, y2, duration_ms))
+        return
     await _run_ok(
         ["shell", f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(duration_ms)}"],
         device=serial, timeout=20,
@@ -497,10 +524,16 @@ async def input_swipe(serial: str, x1: int, y1: int, x2: int, y2: int, duration_
 
 
 async def input_text(serial: str, text: str) -> None:
+    if mobile_hub.is_mobile(serial):
+        await _call_mobile(mobile_hub.input_text(serial, text))
+        return
     await _run_ok(["shell", _escape_input_text(text)], device=serial, timeout=20)
 
 
 async def input_keyevent(serial: str, keycode: int) -> None:
+    if mobile_hub.is_mobile(serial):
+        await _call_mobile(mobile_hub.input_keyevent(serial, keycode))
+        return
     await _run_ok(["shell", f"input keyevent {int(keycode)}"], device=serial, timeout=15)
 
 
@@ -511,6 +544,9 @@ KEYCODES = {
 
 
 async def launch_app(serial: str, package: str) -> None:
+    if mobile_hub.is_mobile(serial):
+        await _call_mobile(mobile_hub.launch_app(serial, package))
+        return
     rc, out = await shell(serial, f"monkey -p {shlex.quote(package)} -c android.intent.category.LAUNCHER 1", timeout=25)
     if rc != 0 or "No activities found" in out or "Error" in out:
         await _run_ok(["shell", f"am start -n {shlex.quote(package)}"], device=serial, timeout=20)
@@ -562,6 +598,8 @@ async def ensure_awake(serial: str) -> Optional[str]:
     检测到熄屏先发唤醒键，并返回给界面展示的说明；探测/唤醒的任何异常都
     吞掉——检测本身绝不能拦下用户本来要执行的注入。
     """
+    if mobile_hub.is_mobile(serial):
+        return await mobile_hub.ensure_awake(serial)
     now = time.time()
     hit = _awake_cache.get(serial)
     awake = hit[1] if (hit and now - hit[0] < AWAKE_CHECK_TTL) else None
@@ -595,6 +633,8 @@ async def install(serial: str, apk_path: str, extra_args: Optional[list[str]] = 
 
 async def screenshot_bytes(serial: str, timeout: float = 20) -> bytes:
     """exec-out screencap -p 返回原始 PNG 字节。"""
+    if mobile_hub.is_mobile(serial):
+        return await _call_mobile(mobile_hub.screenshot_bytes(serial, timeout=timeout))
     return await _run_ok(["exec-out", "screencap", "-p"], device=serial, timeout=timeout)
 
 
@@ -700,8 +740,11 @@ def _node_to_dict(node: ET.Element, depth: int = 0) -> dict:
 
 async def _dump_xml(serial: str, timeout: float = 25) -> Optional[ET.Element]:
     """执行 uiautomator dump 并返回解析后的 XML 根节点（失败返回 None）。"""
-    await _run_ok(["shell", "uiautomator", "dump", _UIDUMP_REMOTE], device=serial, timeout=timeout)
-    rc, xml_text = await shell(serial, f"cat {_UIDUMP_REMOTE}", timeout=15)
+    if mobile_hub.is_mobile(serial):
+        xml_text = await _call_mobile(mobile_hub.dump_xml(serial, timeout=timeout))
+    else:
+        await _run_ok(["shell", "uiautomator", "dump", _UIDUMP_REMOTE], device=serial, timeout=timeout)
+        _rc, xml_text = await shell(serial, f"cat {_UIDUMP_REMOTE}", timeout=15)
     try:
         return ET.fromstring(xml_text)
     except ET.ParseError:
@@ -965,6 +1008,8 @@ async def read_metrics(serial: str) -> dict:
 
 async def list_apps(serial: str) -> list[str]:
     """列出第三方应用包名（pm list packages -3）。"""
+    if mobile_hub.is_mobile(serial):
+        return await _call_mobile(mobile_hub.list_apps(serial))
     out = await _run_ok(["shell", "pm", "list", "packages", "-3"], device=serial, timeout=30)
     return sorted(line.strip()[8:] for line in out.decode("utf-8", "replace").splitlines()
                   if line.strip().startswith("package:"))
