@@ -1058,6 +1058,22 @@ body.is-electron #btn-theme { display: none; }
 .lan-grid input { width: 100%; }
 .lan-row { display: flex; align-items: center; gap: 8px; }
 .lan-row input { flex: 1; }
+.lan-tabs {
+  display: inline-grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
+  background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: var(--radius-md); padding: 3px; width: 100%;
+}
+.lan-tab {
+  border: none; background: transparent; color: var(--ink-muted);
+  padding: 6px 10px; border-radius: 6px; font-size: 12px; font-weight: 500; cursor: pointer;
+}
+.lan-tab.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.lan-pair-grid { display: grid; grid-template-columns: 1fr 130px; gap: 8px; }
+.lan-pair-grid input { width: 100%; }
+.lan-auto-card {
+  display: flex; align-items: center; gap: 10px; padding: 10px 12px;
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius-md);
+}
 
 .toasts {
   position: fixed; right: 18px; bottom: 18px;

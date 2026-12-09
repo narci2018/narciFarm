@@ -218,10 +218,93 @@ async def discover_mdns_targets(timeout: float = 3.0) -> list[str]:
     return targets
 
 
+_INET_IPV4_RE = re.compile(r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})(?:/\d+)?\b")
+_ROUTE_SRC_RE = re.compile(r"\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})\b")
+
+
+def _extract_valid_lan_ip(text: str, pattern: re.Pattern) -> Optional[str]:
+    for m in pattern.finditer(text):
+        ip_str = m.group(1)
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if isinstance(ip_obj, ipaddress.IPv4Address) and not ip_obj.is_loopback and not ip_obj.is_link_local:
+            return ip_str
+    return None
+
+
+async def get_device_wlan_ip(serial: str) -> Optional[str]:
+    """查询已连接设备的 Wi-Fi IPv4 地址（优先 wlan0，回退 ip route）。"""
+    for cmd in (
+        ["shell", "ip", "-o", "-4", "addr", "show", "wlan0"],
+        ["shell", "ip", "route"],
+        ["shell", "ip", "-o", "-4", "addr", "show"],
+    ):
+        try:
+            rc, out, _ = await _run(cmd, device=serial, timeout=8)
+        except AdbError:
+            continue
+        if rc != 0:
+            continue
+        text = out.decode("utf-8", "replace")
+        pat = _ROUTE_SRC_RE if cmd[1:] == ["ip", "route"] else _INET_IPV4_RE
+        ip = _extract_valid_lan_ip(text, pat)
+        if ip:
+            return ip
+    return None
+
+
 async def enable_tcpip(serial: str, port: int = 5555) -> str:
     """对已连接设备开启 TCP/IP ADB 监听（通常用于 USB 设备转无线调试）。"""
     out = await _run_ok(["tcpip", str(int(port))], device=serial, timeout=10)
     return out.decode("utf-8", "replace").strip()
+
+
+async def usb_to_wifi(serial: str, port: int = 5555) -> dict:
+    """将 USB 已连接设备转为无线 ADB：自动探测 Wi-Fi IP -> tcpip -> adb connect。"""
+    port = max(1, min(65535, int(port)))
+    ip = await get_device_wlan_ip(serial)
+    if not ip:
+        raise AdbError("未检测到设备 Wi-Fi IP，请确认手机已连接 Wi-Fi")
+    tcpip_out = await enable_tcpip(serial, port=port)
+    wifi_serial = f"{ip}:{port}"
+    connect_out = ""
+    ok = False
+    for delay in (1.2, 1.0):
+        await asyncio.sleep(delay)
+        try:
+            connect_out = await connect(wifi_serial)
+        except AdbError as e:
+            connect_out = str(e)
+        if "connected" in connect_out.lower():
+            ok = True
+            break
+    bus.info(f"USB 转 Wi-Fi {serial} -> {wifi_serial}: {connect_out or tcpip_out}")
+    return {
+        "ok": ok,
+        "serial": serial,
+        "wifi_serial": wifi_serial,
+        "ip": ip,
+        "port": port,
+        "tcpip_out": tcpip_out,
+        "connect_out": connect_out,
+    }
+
+
+async def pair(host_port: str, code: str) -> str:
+    """Android 11+ 无线调试配对（adb pair <ip>:<pair_port> <code>）。"""
+    target = host_port.strip()
+    pairing_code = code.strip()
+    if not target or ":" not in target:
+        raise AdbError("配对地址格式应为 IP:配对端口")
+    if not pairing_code:
+        raise AdbError("请输入 6 位配对码")
+    rc, out, err = await _run(["pair", target, pairing_code], timeout=20)
+    text = (out + err).decode("utf-8", "replace").strip()
+    if rc != 0 and "successfully paired" not in text.lower():
+        raise AdbError(text or f"adb pair 失败 (rc={rc})")
+    return text
 
 
 def _expand_cidr_hosts(cidr_spec: str, max_hosts_per_net: int = 1024) -> list[str]:

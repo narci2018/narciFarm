@@ -162,3 +162,168 @@ def test_api_scan_lan_auto_connect_and_tcpip(api, monkeypatch):
     r_tcp = tc.post("/api/devices/USB123/tcpip", json={"port": 5555}, headers=headers)
     assert r_tcp.status_code == 200
     assert r_tcp.json()["ok"] is True
+
+
+def test_get_device_wlan_ip_and_usb_to_wifi(monkeypatch):
+    async def noop_sleep(_secs):
+        return None
+
+    async def fake_run(args, timeout=20, device=None, input_data=None):
+        assert device == "USB99"
+        if args == ["shell", "ip", "-o", "-4", "addr", "show", "wlan0"]:
+            return 0, b"25: wlan0    inet 192.168.11.88/24 brd 192.168.11.255 scope global wlan0", b""
+        return 1, b"", b""
+
+    async def fake_tcpip(serial, port=5555):
+        assert serial == "USB99"
+        return f"restarting in TCP mode port: {port}"
+
+    async def fake_connect(ep):
+        return f"connected to {ep}"
+
+    monkeypatch.setattr(adb.asyncio, "sleep", noop_sleep)
+    monkeypatch.setattr(adb, "_run", fake_run)
+    monkeypatch.setattr(adb, "enable_tcpip", fake_tcpip)
+    monkeypatch.setattr(adb, "connect", fake_connect)
+
+    ip = asyncio.run(adb.get_device_wlan_ip("USB99"))
+    assert ip == "192.168.11.88"
+
+    res = asyncio.run(adb.usb_to_wifi("USB99", port=5555))
+    assert res["ok"] is True
+    assert res["wifi_serial"] == "192.168.11.88:5555"
+
+    # Missing Wi-Fi IP raises AdbError
+    async def fake_run_empty(*_a, **_kw):
+        return 0, b"1: lo inet 127.0.0.1/8", b""
+
+    monkeypatch.setattr(adb, "_run", fake_run_empty)
+    with pytest.raises(adb.AdbError):
+        asyncio.run(adb.usb_to_wifi("USB99"))
+
+
+def test_adb_pair_success_and_error(monkeypatch):
+    async def fake_run_ok(args, timeout=20, device=None, input_data=None):
+        assert args == ["pair", "192.168.11.88:37123", "482910"]
+        return 0, b"Successfully paired to 192.168.11.88:37123 [guid=adb-xxx]", b""
+
+    monkeypatch.setattr(adb, "_run", fake_run_ok)
+    out = asyncio.run(adb.pair("192.168.11.88:37123", "482910"))
+    assert "Successfully paired" in out
+
+    async def fake_run_fail(*_a, **_kw):
+        return 1, b"", b"Failed: Wrong password"
+
+    monkeypatch.setattr(adb, "_run", fake_run_fail)
+    with pytest.raises(adb.AdbError):
+        asyncio.run(adb.pair("192.168.11.88:37123", "000000"))
+
+
+def test_api_lan_settings_usb_to_wifi_and_pair(api, monkeypatch):
+    tc, headers = api
+    from narci import db
+
+    async def noop_sleep(_secs):
+        return None
+
+    monkeypatch.setattr(adb.asyncio, "sleep", noop_sleep)
+    monkeypatch.setattr(nm.asyncio, "sleep", noop_sleep)
+
+    async def fake_refresh():
+        return 1
+
+    monkeypatch.setattr(nm, "refresh_devices", fake_refresh)
+
+    r_set = tc.put("/api/devices/lan_settings", json={"auto_usb_wifi": True}, headers=headers)
+    assert r_set.status_code == 200
+    assert r_set.json()["auto_usb_wifi"] is True
+    assert db.get_setting("auto_usb_wifi") == "1"
+
+    r_info = tc.get("/api/devices/lan_info", headers=headers)
+    assert r_info.json()["auto_usb_wifi"] is True
+
+    tc.put("/api/devices/lan_settings", json={"auto_usb_wifi": False}, headers=headers)
+
+    async def fake_usb_to_wifi(serial, port=5555):
+        return {
+            "ok": True,
+            "serial": serial,
+            "wifi_serial": f"192.168.11.77:{port}",
+            "ip": "192.168.11.77",
+            "port": port,
+            "tcpip_out": "restarting",
+            "connect_out": f"connected to 192.168.11.77:{port}",
+        }
+
+    monkeypatch.setattr(adb, "usb_to_wifi", fake_usb_to_wifi)
+    r_u2w = tc.post("/api/devices/USB123/usb_to_wifi", json={"port": 5555}, headers=headers)
+    assert r_u2w.status_code == 200
+    assert r_u2w.json()["wifi_serial"] == "192.168.11.77:5555"
+
+    async def fake_pair(addr, code):
+        return f"Successfully paired to {addr} [guid=abc]"
+
+    async def fake_mdns():
+        return ["192.168.11.88:41999"]
+
+    async def fake_connect(ep):
+        return f"connected to {ep}"
+
+    monkeypatch.setattr(adb, "pair", fake_pair)
+    monkeypatch.setattr(adb, "discover_mdns_targets", fake_mdns)
+    monkeypatch.setattr(adb, "connect", fake_connect)
+
+    r_pair = tc.post(
+        "/api/devices/pair",
+        json={"host": "192.168.11.88", "pair_port": 37123, "code": "482910"},
+        headers=headers,
+    )
+    assert r_pair.status_code == 200
+    assert r_pair.json()["ok"] is True
+    assert r_pair.json()["connected"] == "192.168.11.88:41999"
+
+
+def test_refresh_devices_auto_usb_wifi_skips_active_mirror(api, monkeypatch):
+    _tc, _headers = api
+    from narci import db
+
+    db.set_setting("auto_usb_wifi", "1")
+    nm._usb_wifi_tried_at.clear()
+    nm._usb_wifi_map.clear()
+
+    async def fake_list():
+        return [
+            {"serial": "USB_IDLE", "state": "device", "model": "Redmi", "product": "", "device": "", "transport_id": ""},
+            {"serial": "USB_BUSY", "state": "device", "model": "Redmi", "product": "", "device": "", "transport_id": ""},
+        ]
+
+    async def fake_info(_s):
+        return {"model": "Redmi", "android_version": "14", "sdk": "34"}
+
+    async def fake_size(_s):
+        return 1080, 2400
+
+    async def fake_jar(_s):
+        return None
+
+    triggered = []
+
+    async def fake_usb_to_wifi(serial, port=5555):
+        triggered.append((serial, port))
+        return {"ok": False, "serial": serial, "wifi_serial": ""}
+
+    monkeypatch.setattr(adb, "list_devices", fake_list)
+    monkeypatch.setattr(adb, "get_build_info", fake_info)
+    monkeypatch.setattr(adb, "get_screen_size", fake_size)
+    monkeypatch.setattr(nm, "ensure_jar_pushed", fake_jar)
+    monkeypatch.setattr(adb, "usb_to_wifi", fake_usb_to_wifi)
+    monkeypatch.setattr(nm.hub, "get", lambda s: object() if s == "USB_BUSY" else None)
+
+    async def run_once():
+        await nm.refresh_devices()
+        await asyncio.sleep(0.02)
+
+    asyncio.run(run_once())
+    db.set_setting("auto_usb_wifi", "0")
+    assert triggered == [("USB_IDLE", 5555)]
+

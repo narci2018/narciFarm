@@ -28,6 +28,8 @@ _START_TIME = time.time()
 _wm_size_cache: dict[str, tuple[float, tuple[int, int]]] = {}
 _info_fetch_at: dict[str, float] = {}
 _wifi_retry_at: dict[str, float] = {}
+_usb_wifi_tried_at: dict[str, float] = {}
+_usb_wifi_map: dict[str, str] = {}
 _background: list[asyncio.Task] = []
 
 
@@ -117,8 +119,22 @@ async def refresh_devices() -> int:
                 except Exception as e:
                     bus.warn(f"读取设备信息失败 {serial}: {e}")
                     _info_fetch_at[serial] = time.time() - 240
-    # WiFi 设备自动重连: 注册表里的无线设备(序列号含 ":")掉线时每 60s 尝试一次
+    # 自动将新接入的 USB 设备转为 Wi-Fi (tcpip 5555)，仅在用户开启设置且无活跃投屏时触发
     now = time.time()
+    if db.get_setting("auto_usb_wifi", "0") == "1":
+        for serial in list(online.keys()):
+            if ":" in serial:
+                continue
+            mapped = _usb_wifi_map.get(serial)
+            if mapped and mapped in online:
+                continue
+            if hub.get(serial) is not None:
+                continue
+            if now - _usb_wifi_tried_at.get(serial, 0) < 120:
+                continue
+            _usb_wifi_tried_at[serial] = now
+            asyncio.create_task(_auto_usb_to_wifi(serial))
+    # WiFi 设备自动重连: 注册表里的无线设备(序列号含 ":")掉线时每 60s 尝试一次
     for row in db.list_devices(include_disabled=False):
         serial = row["serial"]
         if ":" not in serial or serial in online:
@@ -132,6 +148,18 @@ async def refresh_devices() -> int:
         except Exception as e:
             bus.warn(f"WiFi 重连失败 {serial}: {e}")
     return len(online)
+
+
+async def _auto_usb_to_wifi(serial: str) -> None:
+    try:
+        res = await adb.usb_to_wifi(serial, port=5555)
+        if res.get("wifi_serial"):
+            _usb_wifi_map[serial] = res["wifi_serial"]
+        if res.get("ok"):
+            with suppress(Exception):
+                await refresh_devices()
+    except Exception as e:
+        bus.warn(f"USB 自动转 Wi-Fi 跳过 {serial}: {e}")
 
 
 # ---------- FastAPI ----------
@@ -262,7 +290,22 @@ async def api_devices(refresh: bool = False, request: Request = None):
 
 @app.get("/api/devices/lan_info")
 async def api_lan_info():
-    return {"cidrs": adb.detect_local_cidrs()}
+    return {
+        "cidrs": adb.detect_local_cidrs(),
+        "auto_usb_wifi": db.get_setting("auto_usb_wifi", "0") == "1",
+    }
+
+
+@app.put("/api/devices/lan_settings")
+async def api_lan_settings(body: dict = None):
+    body = body or {}
+    on = bool(body.get("auto_usb_wifi", False))
+    db.set_setting("auto_usb_wifi", "1" if on else "0")
+    bus.info(f"USB 自动转 Wi-Fi 设置已更新: {'开启' if on else '关闭'}")
+    if on:
+        with suppress(Exception):
+            await refresh_devices()
+    return {"ok": True, "auto_usb_wifi": on}
 
 
 @app.post("/api/devices/scan_lan")
@@ -304,12 +347,84 @@ async def api_connect_device(body: dict = None):
     return {"ok": ok, "serial": serial, "out": out}
 
 
+@app.post("/api/devices/pair")
+async def api_pair_device(body: dict = None):
+    body = body or {}
+    addr = str(body.get("addr") or "").strip()
+    host = str(body.get("host") or "").strip()
+    pair_port = body.get("pair_port") or body.get("port")
+    if not addr:
+        if host and ":" in host:
+            addr = host
+        elif host and pair_port:
+            addr = f"{host}:{max(1, min(65535, int(pair_port)))}"
+    code = str(body.get("code") or "").strip()
+    if not addr or ":" not in addr:
+        raise HTTPException(400, "请输入配对 IP 和端口（如 192.168.11.88:37123）")
+    if not code:
+        raise HTTPException(400, "请输入 6 位无线调试配对码")
+    try:
+        pair_out = await adb.pair(addr, code)
+    except adb.AdbError as e:
+        raise HTTPException(400, str(e))
+
+    paired = "successfully paired" in pair_out.lower()
+    connected_ep = ""
+    connect_out = ""
+    ip_only = addr.partition(":")[0]
+
+    if paired:
+        connect_addr = str(body.get("connect_addr") or "").strip()
+        connect_port = body.get("connect_port")
+        if not connect_addr and connect_port:
+            connect_addr = f"{ip_only}:{max(1, min(65535, int(connect_port)))}"
+        if not connect_addr:
+            await asyncio.sleep(0.5)
+            for ep in await adb.discover_mdns_targets():
+                if ep.startswith(ip_only + ":") and ep != addr:
+                    connect_addr = ep
+                    break
+        if connect_addr:
+            try:
+                connect_out = await adb.connect(connect_addr)
+                if "connected" in connect_out.lower():
+                    connected_ep = connect_addr
+            except adb.AdbError as e:
+                connect_out = str(e)
+        with suppress(Exception):
+            await refresh_devices()
+
+    return {
+        "ok": paired,
+        "addr": addr,
+        "pair_out": pair_out,
+        "connected": connected_ep,
+        "connect_out": connect_out,
+    }
+
+
 @app.post("/api/devices/{serial}/tcpip")
 async def api_device_tcpip(serial: str, body: dict = None):
     body = body or {}
-    port = int(body.get("port", 5555))
+    port = max(1, min(65535, int(body.get("port", 5555))))
     out = await adb.enable_tcpip(serial, port=port)
     return {"ok": True, "port": port, "out": out}
+
+
+@app.post("/api/devices/{serial}/usb_to_wifi")
+async def api_device_usb_to_wifi(serial: str, body: dict = None):
+    body = body or {}
+    port = max(1, min(65535, int(body.get("port", 5555))))
+    try:
+        res = await adb.usb_to_wifi(serial, port=port)
+    except adb.AdbError as e:
+        raise HTTPException(400, str(e))
+    if res.get("wifi_serial"):
+        _usb_wifi_map[serial] = res["wifi_serial"]
+    if res.get("ok"):
+        with suppress(Exception):
+            await refresh_devices()
+    return res
 
 
 @app.post("/api/devices/refresh")

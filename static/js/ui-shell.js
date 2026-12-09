@@ -300,6 +300,8 @@
         { title: '刷新设备列表', kind: '动作', search: 'refresh devices 刷新', run: () => document.getElementById('btn-refresh')?.click() },
         { title: '扫描局域网 ADB', kind: '动作', search: 'scan lan 扫描', run: () => document.getElementById('btn-scan')?.click() },
         { title: '局域网扫描网段与无线直连设置', kind: '动作', search: 'lan cidr wifi tcpip connect 网段 直连', run: () => document.getElementById('btn-scan-opts')?.click() },
+        { title: 'USB 一键转 Wi-Fi 无线调试', kind: '动作', search: 'usb wifi tcpip 无线', run: () => window.__openLanScanTab?.('usb') },
+        { title: 'Android 11+ 无线调试配对码配对', kind: '动作', search: 'pair wireless 无线 配对', run: () => window.__openLanScanTab?.('pair') },
         { title: '切换深色 / 浅白主题', kind: '动作', search: 'theme dark light 主题 浅白', run: () => document.getElementById('btn-theme')?.click() }
       );
       return cmds;
@@ -475,10 +477,42 @@
     const portInp = document.getElementById('lan-port-input');
     const directInp = document.getElementById('lan-direct-addr');
     const usbSel = document.getElementById('lan-usb-select');
+    const usbRefreshBtn = document.getElementById('lan-usb-refresh');
+    const usbToWifiBtn = document.getElementById('lan-usb-to-wifi');
     const usbBtn = document.getElementById('lan-usb-tcpip');
+    const autoChk = document.getElementById('lan-auto-usb-wifi');
+    const autoBadge = document.getElementById('lan-auto-badge');
+    const pairHostInp = document.getElementById('pair-host');
+    const pairPortInp = document.getElementById('pair-port');
+    const pairCodeInp = document.getElementById('pair-code');
+    const pairConnPortInp = document.getElementById('pair-connect-port');
+    const pairGoBtn = document.getElementById('lan-pair-go');
     const resBox = document.getElementById('lan-modal-result');
     const scanBtn = document.getElementById('lan-scan-go');
     const directBtn = document.getElementById('lan-direct-go');
+
+    function setLanTab(name) {
+      const target = name === 'usb' || name === 'pair' ? name : 'scan';
+      modal.querySelectorAll('.lan-tab[data-lantab]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.lantab === target);
+      });
+      modal.querySelectorAll('.lan-pane[data-lanpane]').forEach((pane) => {
+        pane.classList.toggle('hidden', pane.dataset.lanpane !== target);
+      });
+    }
+
+    modal.querySelectorAll('.lan-tab[data-lantab]').forEach((btn) => {
+      btn.onclick = () => setLanTab(btn.dataset.lantab);
+    });
+
+    function syncAutoBadge(on) {
+      if (autoChk) autoChk.checked = !!on;
+      if (autoBadge) {
+        autoBadge.textContent = on ? '已开启' : '已关闭';
+        autoBadge.style.color = on ? 'var(--accent)' : 'var(--ink-muted)';
+        autoBadge.style.borderColor = on ? 'rgba(24,169,153,0.45)' : 'var(--border)';
+      }
+    }
 
     function showResult(msg) {
       if (!resBox) return;
@@ -489,6 +523,7 @@
     async function refreshModalData() {
       try {
         const info = await API.get('/api/devices/lan_info');
+        syncAutoBadge(!!info.auto_usb_wifi);
         if (chipsEl) {
           chipsEl.innerHTML = '';
           (info.cidrs || []).forEach((c) => {
@@ -519,12 +554,14 @@
           usbSel.disabled = usbDevs.length === 0;
         }
         if (usbBtn) usbBtn.disabled = usbDevs.length === 0;
+        if (usbToWifiBtn) usbToWifiBtn.disabled = usbDevs.length === 0;
       } catch (_e) {}
     }
 
-    function open() {
+    function open(tabName = 'scan') {
       modal.classList.remove('hidden');
       if (resBox) resBox.classList.add('hidden');
+      setLanTab(tabName);
       refreshModalData();
     }
 
@@ -532,7 +569,8 @@
       modal.classList.add('hidden');
     }
 
-    trigger.onclick = open;
+    window.__openLanScanTab = open;
+    trigger.onclick = () => open('scan');
     document.getElementById('lan-modal-close')?.addEventListener('click', close);
     modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
     document.addEventListener('keydown', (e) => {
@@ -581,6 +619,48 @@
       };
     }
 
+    if (autoChk) {
+      autoChk.onchange = async () => {
+        const next = !!autoChk.checked;
+        try {
+          const r = await API.put('/api/devices/lan_settings', { auto_usb_wifi: next });
+          syncAutoBadge(!!r.auto_usb_wifi);
+          showResult(r.auto_usb_wifi ? '已开启“USB 自动转 Wi-Fi”，新插上的 USB 设备将自动切为 5555 无线连接。' : '已关闭“USB 自动转 Wi-Fi”。');
+          if (typeof toast === 'function') toast(r.auto_usb_wifi ? '已开启 USB 自动转 Wi-Fi' : '已关闭 USB 自动转 Wi-Fi', 'ok');
+          if (typeof refreshDevices === 'function') refreshDevices(true);
+        } catch (e) {
+          syncAutoBadge(!next);
+          showResult(`保存设置失败: ${e.message || e}`);
+        }
+      };
+    }
+
+    if (usbRefreshBtn) usbRefreshBtn.onclick = refreshModalData;
+
+    if (usbToWifiBtn) {
+      usbToWifiBtn.onclick = async () => {
+        const serial = usbSel ? usbSel.value : '';
+        if (!serial) return;
+        usbToWifiBtn.disabled = true;
+        usbToWifiBtn.textContent = '探测 IP 并转换中...';
+        try {
+          const r = await API.post(`/api/devices/${encodeURIComponent(serial)}/usb_to_wifi`, { port: 5555 });
+          if (r.ok) {
+            showResult(`转换成功: ${r.wifi_serial}（${r.connect_out || 'connected'}）。现在可以拔掉 USB 线！`);
+            if (typeof toast === 'function') toast(`已转为 Wi-Fi: ${r.wifi_serial}`, 'ok', 6000);
+            if (typeof refreshDevices === 'function') refreshDevices(true);
+          } else {
+            showResult(`已开启 5555，但自动连接 ${r.wifi_serial} 未成功: ${r.connect_out || r.tcpip_out}`);
+          }
+        } catch (e) {
+          showResult(`转换失败: ${e.message || e}`);
+        } finally {
+          usbToWifiBtn.disabled = false;
+          usbToWifiBtn.textContent = '一键转 Wi-Fi (自动连 IP:5555)';
+        }
+      };
+    }
+
     if (usbBtn) {
       usbBtn.onclick = async () => {
         const serial = usbSel ? usbSel.value : '';
@@ -594,6 +674,47 @@
           showResult(`启用失败: ${e.message || e}`);
         } finally {
           usbBtn.disabled = false;
+        }
+      };
+    }
+
+    if (pairHostInp) {
+      pairHostInp.addEventListener('input', () => {
+        const v = pairHostInp.value.trim();
+        const m = v.match(/^(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})$/);
+        if (m) {
+          pairHostInp.value = m[1];
+          if (pairPortInp) pairPortInp.value = m[2];
+          if (pairCodeInp) pairCodeInp.focus();
+        }
+      });
+    }
+
+    if (pairGoBtn) {
+      pairGoBtn.onclick = async () => {
+        const host = (pairHostInp ? pairHostInp.value : '').trim();
+        const pairPort = Number(pairPortInp ? pairPortInp.value : 0);
+        const code = (pairCodeInp ? pairCodeInp.value : '').trim();
+        const connectPort = Number(pairConnPortInp ? pairConnPortInp.value : 0);
+        if (!host || !pairPort) { showResult('请输入手机 IP 和配对端口'); return; }
+        if (!code) { showResult('请输入 6 位 WLAN 配对码'); return; }
+        pairGoBtn.disabled = true;
+        pairGoBtn.textContent = '正在配对...';
+        try {
+          const payload = { host, pair_port: pairPort, code };
+          if (connectPort > 0) payload.connect_port = connectPort;
+          const r = await API.post('/api/devices/pair', payload);
+          const msg = r.connected
+            ? `配对并连接成功: ${r.connected}（${r.pair_out}）`
+            : `配对完成: ${r.pair_out}${r.connect_out ? '；连接提示: ' + r.connect_out : '；请在手机查看无线调试连接端口并直连。'}`;
+          showResult(msg);
+          if (typeof toast === 'function') toast(r.connected ? `无线调试已上线: ${r.connected}` : '配对成功', 'ok', 6000);
+          if (typeof refreshDevices === 'function') refreshDevices(true);
+        } catch (e) {
+          showResult(`配对失败: ${e.message || e}`);
+        } finally {
+          pairGoBtn.disabled = false;
+          pairGoBtn.textContent = '配对并自动连接';
         }
       };
     }
