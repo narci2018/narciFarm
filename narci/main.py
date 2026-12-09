@@ -147,7 +147,39 @@ async def refresh_devices() -> int:
             bus.info(f"WiFi 重连 {serial}: {out}")
         except Exception as e:
             bus.warn(f"WiFi 重连失败 {serial}: {e}")
+    # 自动清理已被 Wi-Fi 接管的未插线 USB 影子记录
+    for usb_s, wifi_s in list(_usb_wifi_map.items()):
+        if wifi_s in online and usb_s not in online and db.get_device(usb_s):
+            if await _remove_device(usb_s):
+                bus.info(f"已自动清理已转 Wi-Fi 的旧 USB 记录: {usb_s}")
+    # 若开启了“自动清理长期离线设备”，移除离线超过 5 分钟的无用条目
+    if db.get_setting("auto_prune_offline", "0") == "1":
+        for row in list(db.list_devices(include_disabled=True)):
+            s = row["serial"]
+            if s in online:
+                continue
+            ls = row.get("last_seen") or ""
+            try:
+                age = now - time.mktime(time.strptime(str(ls), "%Y-%m-%d %H:%M:%S"))
+            except (ValueError, TypeError):
+                age = 999999
+            if age > 300:
+                if await _remove_device(s):
+                    bus.info(f"已自动清理离线设备: {s}")
     return len(online)
+
+
+async def _remove_device(serial: str) -> bool:
+    client = hub.get(serial)
+    if client is not None:
+        with suppress(Exception):
+            await client.stop("设备已移除")
+    if ":" in serial:
+        with suppress(Exception):
+            await adb.disconnect(serial)
+    for cache in (_wm_size_cache, _info_fetch_at, _wifi_retry_at, _usb_wifi_tried_at, _usb_wifi_map):
+        cache.pop(serial, None)
+    return db.delete_device(serial)
 
 
 async def _auto_usb_to_wifi(serial: str) -> None:
@@ -293,19 +325,29 @@ async def api_lan_info():
     return {
         "cidrs": adb.detect_local_cidrs(),
         "auto_usb_wifi": db.get_setting("auto_usb_wifi", "0") == "1",
+        "auto_prune_offline": db.get_setting("auto_prune_offline", "0") == "1",
     }
 
 
 @app.put("/api/devices/lan_settings")
 async def api_lan_settings(body: dict = None):
     body = body or {}
-    on = bool(body.get("auto_usb_wifi", False))
-    db.set_setting("auto_usb_wifi", "1" if on else "0")
-    bus.info(f"USB 自动转 Wi-Fi 设置已更新: {'开启' if on else '关闭'}")
-    if on:
-        with suppress(Exception):
-            await refresh_devices()
-    return {"ok": True, "auto_usb_wifi": on}
+    if "auto_usb_wifi" in body:
+        on = bool(body["auto_usb_wifi"])
+        db.set_setting("auto_usb_wifi", "1" if on else "0")
+        bus.info(f"USB 自动转 Wi-Fi 设置已更新: {'开启' if on else '关闭'}")
+        if on:
+            with suppress(Exception):
+                await refresh_devices()
+    if "auto_prune_offline" in body:
+        on_prune = bool(body["auto_prune_offline"])
+        db.set_setting("auto_prune_offline", "1" if on_prune else "0")
+        bus.info(f"自动清理离线设备设置已更新: {'开启' if on_prune else '关闭'}")
+    return {
+        "ok": True,
+        "auto_usb_wifi": db.get_setting("auto_usb_wifi", "0") == "1",
+        "auto_prune_offline": db.get_setting("auto_prune_offline", "0") == "1",
+    }
 
 
 @app.post("/api/devices/scan_lan")
@@ -433,10 +475,38 @@ async def api_refresh():
     return {"online": n}
 
 
+@app.post("/api/devices/prune_offline")
+async def api_prune_offline(body: dict = None):
+    body = body or {}
+    include_local_ghosts = bool(body.get("include_local_ghosts", True))
+    adb_list = await adb.list_devices()
+    online = {d["serial"] for d in adb_list if d["state"] == "device"}
+    has_emulator = any(s.startswith("emulator-") for s in online)
+    local_ips = adb.get_local_ipv4s()
+    removed: list[str] = []
+    for row in list(db.list_devices(include_disabled=True)):
+        s = row["serial"]
+        ip_part = s.partition(":")[0] if ":" in s else ""
+        is_local_ghost = include_local_ghosts and has_emulator and bool(ip_part) and ip_part in local_ips
+        if s not in online or is_local_ghost:
+            if await _remove_device(s):
+                removed.append(s)
+    if removed:
+        bus.info(f"已手动清理 {len(removed)} 台离线/无效设备: {', '.join(removed)}")
+    return {"ok": True, "removed": removed, "count": len(removed)}
+
+
 @app.put("/api/devices/{serial}")
 async def api_update_device(serial: str, body: dict):
     db.update_device(serial, **{k: v for k, v in body.items() if k in ("notes", "disabled", "group_id")})
     return db.get_device(serial)
+
+
+@app.delete("/api/devices/{serial}")
+async def api_delete_device(serial: str):
+    deleted = await _remove_device(serial)
+    bus.info(f"移除设备记录 {serial}: {'成功' if deleted else '未找到'}")
+    return {"ok": True, "serial": serial, "deleted": deleted}
 
 
 @app.get("/api/devices/{serial}/stream_stats")

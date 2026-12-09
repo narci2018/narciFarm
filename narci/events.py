@@ -1,5 +1,6 @@
 """进程内事件总线：日志环形缓冲 + 文件落盘 + WebSocket 订阅分发。"""
 import asyncio
+import sys
 import threading
 import time
 from collections import deque
@@ -7,6 +8,13 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from .config import DATA_DIR
+
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 _RING_SIZE = 800
 _LOG_FILE = DATA_DIR / "narciFarm.log"

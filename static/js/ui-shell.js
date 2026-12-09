@@ -13,6 +13,7 @@
     sun: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
     warn: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
     edit: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>',
+    trash: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
     popout: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>',
   };
 
@@ -100,10 +101,45 @@
     const devList = document.getElementById('device-list');
     if (devList) {
       const upgradeList = () => {
-        devList.querySelectorAll('li button').forEach((b) => {
-          if (!b.querySelector('svg')) {
-            b.innerHTML = SVG.edit;
-            b.classList.add('icon-only');
+        devList.querySelectorAll('li').forEach((li) => {
+          const editBtn = li.querySelector('button:not(.btn-del-dev)');
+          if (editBtn && !editBtn.querySelector('svg')) {
+            editBtn.innerHTML = SVG.edit;
+            editBtn.classList.add('icon-only');
+          }
+          const cb = li.querySelector('.device-cb');
+          const serial = cb ? cb.value : '';
+          if (serial && !li.querySelector('.btn-del-dev')) {
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'btn small icon-only btn-del-dev';
+            delBtn.title = '移除此设备记录';
+            delBtn.innerHTML = SVG.trash;
+            delBtn.onclick = async (e) => {
+              e.stopPropagation();
+              const isOnline = !!li.querySelector('.dstate.device');
+              if (isOnline && typeof showConfirm === 'function') {
+                const ok = await showConfirm({
+                  title: '移除设备',
+                  message: `设备 ${serial} 当前在线，确定要移除并断开连接？`,
+                  okText: '确定移除',
+                  danger: true,
+                });
+                if (!ok) return;
+              }
+              try {
+                const headers = typeof AuthToken !== 'undefined' && AuthToken.get()
+                  ? { Authorization: 'Bearer ' + AuthToken.get() }
+                  : {};
+                const resp = await fetch(`/api/devices/${encodeURIComponent(serial)}`, { method: 'DELETE', headers });
+                if (!resp.ok) throw new Error(`${resp.status} ${await resp.text()}`);
+                if (typeof toast === 'function') toast(`已移除设备 ${serial}`, 'ok');
+                if (typeof refreshDevices === 'function') refreshDevices(true);
+              } catch (err) {
+                if (typeof toast === 'function') toast(`移除失败: ${err.message || err}`, 'error');
+              }
+            };
+            li.appendChild(delBtn);
           }
         });
         updateSelectedBadge();
@@ -199,6 +235,45 @@
           cb.dispatchEvent(new Event('change', { bubbles: true }));
         });
         updateSelectedBadge();
+      };
+    }
+
+    const pruneBtn = document.getElementById('fleet-prune-offline');
+    if (pruneBtn) {
+      pruneBtn.onclick = async () => {
+        pruneBtn.disabled = true;
+        try {
+          const r = await API.post('/api/devices/prune_offline', { include_local_ghosts: true });
+          const n = r.count || 0;
+          if (typeof toast === 'function') {
+            toast(n ? `已清理 ${n} 台离线/无效设备` : '当前没有需要清理的离线或无效设备', n ? 'ok' : 'info');
+          }
+          if (typeof refreshDevices === 'function') refreshDevices(true);
+        } catch (err) {
+          if (typeof toast === 'function') toast(`清理失败: ${err.message || err}`, 'error');
+        } finally {
+          pruneBtn.disabled = false;
+        }
+      };
+    }
+
+    const autoPruneChk = document.getElementById('fleet-auto-prune');
+    if (autoPruneChk) {
+      if (typeof API !== 'undefined') {
+        API.get('/api/devices/lan_info')
+          .then((info) => { autoPruneChk.checked = !!info.auto_prune_offline; })
+          .catch(() => {});
+      }
+      autoPruneChk.onchange = async () => {
+        const next = !!autoPruneChk.checked;
+        try {
+          const r = await API.put('/api/devices/lan_settings', { auto_prune_offline: next });
+          autoPruneChk.checked = !!r.auto_prune_offline;
+          if (typeof toast === 'function') toast(r.auto_prune_offline ? '已开启自动清理离线设备' : '已关闭自动清理离线设备', 'ok');
+        } catch (err) {
+          autoPruneChk.checked = !next;
+          if (typeof toast === 'function') toast(`保存失败: ${err.message || err}`, 'error');
+        }
       };
     }
 
@@ -302,6 +377,7 @@
         { title: '局域网扫描网段与无线直连设置', kind: '动作', search: 'lan cidr wifi tcpip connect 网段 直连', run: () => document.getElementById('btn-scan-opts')?.click() },
         { title: 'USB 一键转 Wi-Fi 无线调试', kind: '动作', search: 'usb wifi tcpip 无线', run: () => window.__openLanScanTab?.('usb') },
         { title: 'Android 11+ 无线调试配对码配对', kind: '动作', search: 'pair wireless 无线 配对', run: () => window.__openLanScanTab?.('pair') },
+        { title: '清理离线与无效设备记录', kind: '动作', search: 'prune clean offline delete 清理 离线 移除', run: () => document.getElementById('fleet-prune-offline')?.click() },
         { title: '切换深色 / 浅白主题', kind: '动作', search: 'theme dark light 主题 浅白', run: () => document.getElementById('btn-theme')?.click() }
       );
       return cmds;

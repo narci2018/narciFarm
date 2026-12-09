@@ -333,6 +333,13 @@
       <button id="fleet-sel-online" class="btn small" title="勾选全部在线设备">全选</button>
       <button id="fleet-sel-clear" class="btn small" title="清空勾选">清空</button>
     </div>
+    <div class="fleet-subtools">
+      <label class="chk" title="开启后自动清理离线超过 5 分钟的无用设备记录">
+        <input type="checkbox" id="fleet-auto-prune">
+        <span>自动清理离线</span>
+      </label>
+      <button id="fleet-prune-offline" class="btn small danger" title="一键移除所有离线设备及重复的本机模拟器 IP 记录">清理离线</button>
+    </div>
     <ul id="device-list" class="device-list"></ul>
 
     <div class="side-title" style="margin-top:8px">设备分组</div>

@@ -62,10 +62,17 @@ def _friendly_adb_error(args: list[str], err_text: str) -> str:
     return err_text
 
 
+def _decode_bytes(data: bytes) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("gb18030", "replace")
+
+
 async def _run_ok(args: list[str], timeout: float = 20, device: Optional[str] = None) -> bytes:
     rc, out, err = await _run(args, timeout, device)
     if rc != 0:
-        err_text = err.decode("utf-8", "replace").strip()[:300]
+        err_text = _decode_bytes(err).strip()[:300]
         if rc != 0 and not err_text:
             raise AdbError(f"adb {' '.join(args[:3])} 失败(rc={rc})（无错误输出）")
         raise AdbError(f"adb {' '.join(args[:3])} 失败(rc={rc}): {_friendly_adb_error(args, err_text)}")
@@ -104,17 +111,44 @@ def parse_devices_list(text: str) -> list[dict]:
 
 async def list_devices() -> list[dict]:
     out = await _run_ok(["devices", "-l"], timeout=10)
-    return parse_devices_list(out.decode("utf-8", "replace"))
+    return parse_devices_list(_decode_bytes(out))
 
 
 async def connect(serial: str) -> str:
     out = await _run_ok(["connect", serial], timeout=10)
-    return out.decode("utf-8", "replace").strip()
+    return _decode_bytes(out).strip()
 
 
 async def disconnect(serial: str) -> str:
     rc, out, _ = await _run(["disconnect", serial], timeout=10)
-    return out.decode("utf-8", "replace").strip() or f"rc={rc}"
+    return _decode_bytes(out).strip() or f"rc={rc}"
+
+
+def get_local_ipv4s() -> set[str]:
+    """返回本机自身所有 IPv4 地址（含回环与各网卡 IP），用于扫描排重。"""
+    ips: set[str] = {"127.0.0.1"}
+    for probe_host in ("223.5.5.5", "8.8.8.8"):
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect((probe_host, 80))
+            ip = s.getsockname()[0]
+            if ip:
+                ips.add(ip)
+                break
+        except OSError:
+            pass
+        finally:
+            if s is not None:
+                with contextlib.suppress(OSError):
+                    s.close()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            if info[4][0]:
+                ips.add(info[4][0])
+    except OSError:
+        pass
+    return ips
 
 
 def detect_local_cidrs(max_cidrs: int = 6) -> list[str]:
@@ -258,7 +292,7 @@ async def get_device_wlan_ip(serial: str) -> Optional[str]:
 async def enable_tcpip(serial: str, port: int = 5555) -> str:
     """对已连接设备开启 TCP/IP ADB 监听（通常用于 USB 设备转无线调试）。"""
     out = await _run_ok(["tcpip", str(int(port))], device=serial, timeout=10)
-    return out.decode("utf-8", "replace").strip()
+    return _decode_bytes(out).strip()
 
 
 async def usb_to_wifi(serial: str, port: int = 5555) -> dict:
@@ -301,7 +335,7 @@ async def pair(host_port: str, code: str) -> str:
     if not pairing_code:
         raise AdbError("请输入 6 位配对码")
     rc, out, err = await _run(["pair", target, pairing_code], timeout=20)
-    text = (out + err).decode("utf-8", "replace").strip()
+    text = _decode_bytes(out + err).strip()
     if rc != 0 and "successfully paired" not in text.lower():
         raise AdbError(text or f"adb pair 失败 (rc={rc})")
     return text
@@ -336,7 +370,8 @@ async def scan_lan(
     """
     is_auto = not cidr or str(cidr).strip().lower() == "auto"
     target_cidr = ",".join(detect_local_cidrs()) if is_auto else str(cidr).strip()
-    hosts = _expand_cidr_hosts(target_cidr)
+    local_ips = get_local_ipv4s()
+    hosts = [h for h in _expand_cidr_hosts(target_cidr) if not (is_auto and h in local_ips)]
     bus.info(f"扫描局域网 ADB ({target_cidr}, port={port}, {len(hosts)} hosts)")
 
     sem = asyncio.Semaphore(128)
@@ -370,6 +405,8 @@ async def scan_lan(
     if include_mdns:
         for ep in await discover_mdns_targets():
             ip_part, _, p_part = ep.partition(":")
+            if ip_part in local_ips:
+                continue
             label = ip_part if p_part == str(port) and port == 5555 else ep
             if label in seen_found:
                 continue

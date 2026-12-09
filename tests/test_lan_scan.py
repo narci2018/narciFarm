@@ -327,3 +327,114 @@ def test_refresh_devices_auto_usb_wifi_skips_active_mirror(api, monkeypatch):
     db.set_setting("auto_usb_wifi", "0")
     assert triggered == [("USB_IDLE", 5555)]
 
+
+def test_decode_bytes_and_scan_skips_local_ips(monkeypatch):
+    assert adb._decode_bytes("设备已连接".encode("utf-8")) == "设备已连接"
+    assert adb._decode_bytes("由于目标计算机积极拒绝，无法连接".encode("gb18030")) == "由于目标计算机积极拒绝，无法连接"
+
+    monkeypatch.setattr(adb, "detect_local_cidrs", lambda: ["192.168.11.0/30"])
+    monkeypatch.setattr(adb, "get_local_ipv4s", lambda: {"127.0.0.1", "192.168.11.1"})
+    probed = []
+
+    async def fake_open(ip, port):
+        probed.append(ip)
+        raise ConnectionRefusedError()
+
+    async def fake_mdns():
+        return ["192.168.11.1:5555", "192.168.11.2:41234"]
+
+    async def fake_connect(ep):
+        return f"connected to {ep}"
+
+    monkeypatch.setattr(adb.asyncio, "open_connection", fake_open)
+    monkeypatch.setattr(adb, "discover_mdns_targets", fake_mdns)
+    monkeypatch.setattr(adb, "connect", fake_connect)
+
+    found = asyncio.run(adb.scan_lan())
+    assert "192.168.11.1" not in probed
+    assert found == ["192.168.11.2:41234"]
+
+
+def test_delete_and_prune_offline_and_local_ghosts(api, monkeypatch):
+    tc, headers = api
+    from narci import db
+
+    disconnected = []
+
+    async def fake_disconnect(serial):
+        disconnected.append(serial)
+        return f"disconnected {serial}"
+
+    async def fake_list():
+        return [
+            {"serial": "emulator-5554", "state": "device", "model": "SM", "product": "", "device": "", "transport_id": ""},
+            {"serial": "192.168.11.42:5555", "state": "device", "model": "SM", "product": "", "device": "", "transport_id": ""},
+            {"serial": "192.168.11.43:5555", "state": "device", "model": "Redmi", "product": "", "device": "", "transport_id": ""},
+        ]
+
+    monkeypatch.setattr(adb, "disconnect", fake_disconnect)
+    monkeypatch.setattr(adb, "list_devices", fake_list)
+    monkeypatch.setattr(adb, "get_local_ipv4s", lambda: {"127.0.0.1", "192.168.11.42"})
+
+    for s in ("127.0.0.1:64370", "HYUONZDMW8CQ9TON", "emulator-5554", "192.168.11.42:5555", "192.168.11.43:5555"):
+        db.upsert_device(s)
+
+    r_del = tc.delete("/api/devices/127.0.0.1:64370", headers=headers)
+    assert r_del.status_code == 200
+    assert r_del.json()["deleted"] is True
+    assert db.get_device("127.0.0.1:64370") is None
+    assert "127.0.0.1:64370" in disconnected
+
+    r_prune = tc.post("/api/devices/prune_offline", json={"include_local_ghosts": True}, headers=headers)
+    assert r_prune.status_code == 200
+    removed = set(r_prune.json()["removed"])
+    assert {"HYUONZDMW8CQ9TON", "192.168.11.42:5555"}.issubset(removed)
+    assert db.get_device("HYUONZDMW8CQ9TON") is None
+    assert db.get_device("192.168.11.42:5555") is None
+    assert db.get_device("emulator-5554") is not None
+    assert db.get_device("192.168.11.43:5555") is not None
+
+
+def test_refresh_devices_auto_cleans_usb_shadow_and_stale_offline(api, monkeypatch):
+    _tc, _headers = api
+    from narci import db
+
+    nm._usb_wifi_map.clear()
+    nm._usb_wifi_map["USB_OLD"] = "192.168.11.43:5555"
+    db.upsert_device("USB_OLD")
+    db.upsert_device("192.168.11.43:5555")
+    db.upsert_device("STALE_DEV")
+    db.execute("UPDATE devices SET last_seen='2020-01-01 00:00:00' WHERE serial='STALE_DEV'", ())
+    db.set_setting("auto_prune_offline", "1")
+
+    async def fake_list():
+        return [
+            {"serial": "192.168.11.43:5555", "state": "device", "model": "Redmi", "product": "", "device": "", "transport_id": ""},
+        ]
+
+    async def fake_info(_s):
+        return {"model": "Redmi", "android_version": "14", "sdk": "34"}
+
+    async def fake_size(_s):
+        return 1080, 2400
+
+    async def fake_jar(_s):
+        return None
+
+    async def fake_disconnect(s):
+        return f"disconnected {s}"
+
+    monkeypatch.setattr(adb, "list_devices", fake_list)
+    monkeypatch.setattr(adb, "get_build_info", fake_info)
+    monkeypatch.setattr(adb, "get_screen_size", fake_size)
+    monkeypatch.setattr(nm, "ensure_jar_pushed", fake_jar)
+    monkeypatch.setattr(adb, "disconnect", fake_disconnect)
+
+    asyncio.run(nm.refresh_devices())
+    db.set_setting("auto_prune_offline", "0")
+
+    assert db.get_device("USB_OLD") is None
+    assert db.get_device("STALE_DEV") is None
+    assert db.get_device("192.168.11.43:5555") is not None
+
+

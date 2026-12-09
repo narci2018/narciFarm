@@ -440,6 +440,17 @@ def update_device(serial: str, **fields) -> None:
     execute(f"UPDATE devices SET {', '.join(sets)} WHERE serial=?", tuple(params))
 
 
+def delete_device(serial: str) -> bool:
+    existed = get_device(serial) is not None
+    for tbl in ("device_partitions", "device_tags", "bookings", "account_bindings"):
+        try:
+            execute(f"DELETE FROM {tbl} WHERE serial=?", (serial,))
+        except Exception:
+            pass
+    execute("DELETE FROM devices WHERE serial=?", (serial,))
+    return existed
+
+
 # ---------- groups ----------
 
 def list_groups() -> list[dict]:

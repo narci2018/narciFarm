@@ -143,10 +143,52 @@ function stopLocalBackend() {
   } catch (_e) {}
 }
 
+function decodeLogLine(buf) {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch (_e) {
+    try {
+      return new TextDecoder('gb18030').decode(buf);
+    } catch (_e2) {
+      return buf.toString('utf-8');
+    }
+  }
+}
+
+function attachLineStream(stream, onLine) {
+  if (!stream) return;
+  let pending = Buffer.alloc(0);
+  stream.on('data', (chunk) => {
+    pending = Buffer.concat([pending, chunk]);
+    let idx;
+    while ((idx = pending.indexOf(0x0a)) !== -1) {
+      let lineBuf = pending.subarray(0, idx);
+      if (lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d) {
+        lineBuf = lineBuf.subarray(0, lineBuf.length - 1);
+      }
+      pending = pending.subarray(idx + 1);
+      const line = decodeLogLine(lineBuf).trimEnd();
+      if (line) onLine(line);
+    }
+  });
+  stream.on('close', () => {
+    if (pending.length > 0) {
+      const line = decodeLogLine(pending).trimEnd();
+      if (line) onLine(line);
+      pending = Buffer.alloc(0);
+    }
+  });
+}
+
 function spawnBackend(port) {
   const bundledExe = app.isPackaged ? findBundledBackendExe() : null;
   const dataRoot = getDataRoot();
-  const env = { ...process.env, PYTHONUNBUFFERED: '1' };
+  const env = {
+    ...process.env,
+    PYTHONUNBUFFERED: '1',
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8',
+  };
 
   let cmd;
   let args;
@@ -176,12 +218,8 @@ function spawnBackend(port) {
   sendLog(`[desktop] 启动本地后端: ${cmd} ${args.join(' ')}`);
   const proc = spawn(cmd, args, { cwd, windowsHide: true, env });
 
-  proc.stdout.on('data', (buf) => {
-    buf.toString('utf-8').split(/\r?\n/).filter(Boolean).forEach((l) => sendLog(l));
-  });
-  proc.stderr.on('data', (buf) => {
-    buf.toString('utf-8').split(/\r?\n/).filter(Boolean).forEach((l) => sendLog(l));
-  });
+  attachLineStream(proc.stdout, sendLog);
+  attachLineStream(proc.stderr, sendLog);
   proc.on('error', (err) => {
     sendLog(`[desktop] 进程启动错误 (${cmd}): ${err.message}`);
     if (cmd === 'py') {
