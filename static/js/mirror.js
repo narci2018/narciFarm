@@ -153,6 +153,7 @@ class Mirror {
     this._gesture = null;
     this.cropMode = false;
     this._crop = null;
+    this._inputAbort = null;
   }
 
   targets() {
@@ -195,6 +196,7 @@ class Mirror {
     this.ws = new WebSocket(url);
     this.ws.binaryType = 'arraybuffer';
     this.ws.onmessage = (ev) => {
+      if (this.closed) return;
       if (typeof ev.data === 'string') {
         const d = JSON.parse(ev.data);
         if (d.type === 'session') {
@@ -326,11 +328,16 @@ class Mirror {
     const cv = this.canvas;
     cv.style.touchAction = 'none';
     cv.oncontextmenu = (e) => e.preventDefault();
+    if (this._inputAbort) this._inputAbort.abort();
+    this._inputAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const optSig = this._inputAbort ? { signal: this._inputAbort.signal } : undefined;
+    const optWheel = this._inputAbort ? { passive: false, signal: this._inputAbort.signal } : { passive: false };
 
     const startGesture = (nx, ny) => {
       this._gesture = { x0: nx, y0: ny, t0: performance.now(), moved: false };
     };
     const moveGesture = (e) => {
+      if (this.closed) return;
       if (this.cropMode) { this._cropMove(e); return; }
       if (!this._gesture) return;
       const { nx, ny } = this._norm(e);
@@ -341,36 +348,41 @@ class Mirror {
     // PointerEvent 优先(含移动追踪, 拖拽=滑动); 不支持的环境回退鼠标路径。两路径互斥, 避免双重手势。
     if ('PointerEvent' in window) {
       cv.addEventListener('pointerdown', (e) => {
+        if (this.closed) return;
         if (this.cropMode) { this._cropStart(e); return; }
         if (this.fallback) return;
         try { cv.setPointerCapture(e.pointerId); } catch (err) { /* 捕获失败不丢弃手势 */ }
         const { nx, ny } = this._norm(e);
         startGesture(nx, ny);
         Diag.press('pointer');
-      });
-      cv.addEventListener('pointermove', moveGesture);
+      }, optSig);
+      cv.addEventListener('pointermove', moveGesture, optSig);
       cv.addEventListener('pointerup', (e) => {
+        if (this.closed) return;
         if (this.cropMode) { this._cropEnd(e); return; }
         if (!this._gesture) return;
         this._endGesture(e);
-      });
-      cv.addEventListener('pointercancel', () => { this._gesture = null; });
+      }, optSig);
+      cv.addEventListener('pointercancel', () => { this._gesture = null; }, optSig);
     } else {
       cv.addEventListener('mousedown', (e) => {
+        if (this.closed) return;
         if (this.cropMode) { this._cropStart(e); return; }
         if (this.fallback) return;
         const { nx, ny } = this._norm(e);
         startGesture(nx, ny);
         Diag.press('mouse');
-      });
-      cv.addEventListener('mousemove', moveGesture);
+      }, optSig);
+      cv.addEventListener('mousemove', moveGesture, optSig);
       cv.addEventListener('mouseup', (e) => {
+        if (this.closed) return;
         if (this.cropMode) { this._cropEnd(e); return; }
         if (!this._gesture) return;
         this._endGesture(e);
-      });
+      }, optSig);
     }
     cv.addEventListener('wheel', (e) => {
+      if (this.closed) return;
       e.preventDefault();
       // 节流: 一次滚动只发一条 swipe（高频率 wheel 事件会刷屏）
       const now = performance.now();
@@ -384,7 +396,7 @@ class Mirror {
         x2_pct: +nx.toFixed(4), y2_pct: +Math.max(0, Math.min(1, ny + dy)).toFixed(4),
         duration_ms: 120,
       });
-    }, { passive: false });
+    }, optWheel);
   }
   _endGesture(e) {
     const g = this._gesture; this._gesture = null;
@@ -523,6 +535,8 @@ class Mirror {
 
   close() {
     this.closed = true;
+    this._gesture = null;
+    if (this._inputAbort) { this._inputAbort.abort(); this._inputAbort = null; }
     if (this.ws) { try { this.ws.close(); } catch (e) {} }
     if (this.decoder && this.decoder.state !== 'closed') { try { this.decoder.close(); } catch (e) {} }
     if (this.fallback) this.fallback.close();
@@ -588,6 +602,7 @@ class SnapshotMirror {
     // Pointer 优先 + 鼠标兜底（去重）；setPointerCapture 失败不丢弃手势
     if ('PointerEvent' in window) {
       cv.onpointerdown = (e) => {
+        if (this.closed) return;
         try { cv.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
         const { nx, ny } = this._norm(e);
         startGesture(nx, ny);
@@ -595,25 +610,26 @@ class SnapshotMirror {
       };
       cv.onpointercancel = () => { this.gesture = null; };
       cv.onpointermove = (e) => {
-        if (!this.gesture) return;
+        if (this.closed || !this.gesture) return;
         const { nx, ny } = this._norm(e);
         if (Math.hypot(nx - this.gesture.x0, ny - this.gesture.y0) > 0.02) this.gesture.moved = true;
         this.gesture.x1 = nx; this.gesture.y1 = ny;
       };
       cv.onpointerup = (e) => {
-        if (!this.gesture) return;
+        if (this.closed || !this.gesture) return;
         this._pointerHandledAt = Date.now();
         endGesture(e);
       };
     }
     cv.onmousedown = (e) => {
+      if (this.closed) return;
       if (Date.now() - (this._pointerHandledAt || 0) < 300) return;
       const { nx, ny } = this._norm(e);
       startGesture(nx, ny);
       Diag.press('mouse');
     };
     cv.onmouseup = (e) => {
-      if (!this.gesture) return;
+      if (this.closed || !this.gesture) return;
       if (Date.now() - (this._pointerHandledAt || 0) < 300) return;
       endGesture(e);
     };
@@ -625,5 +641,18 @@ class SnapshotMirror {
   _record(step) {
     if (this.opts.recording && this.opts.recording() && this.opts.onGesture) this.opts.onGesture(step);
   }
-  close() { this.closed = true; if (this.timer) clearTimeout(this.timer); }
+  close() {
+    this.closed = true;
+    this.gesture = null;
+    if (this.timer) clearTimeout(this.timer);
+    const cv = this.canvas;
+    if (cv) {
+      cv.onpointerdown = null;
+      cv.onpointermove = null;
+      cv.onpointerup = null;
+      cv.onpointercancel = null;
+      cv.onmousedown = null;
+      cv.onmouseup = null;
+    }
+  }
 }

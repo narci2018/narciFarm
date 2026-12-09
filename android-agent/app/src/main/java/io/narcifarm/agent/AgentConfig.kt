@@ -1,8 +1,10 @@
 package io.narcifarm.agent
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import java.util.UUID
 
 object AgentConfig {
@@ -11,13 +13,21 @@ object AgentConfig {
     private const val KEY_TOKEN = "token"
     private const val KEY_DEVICE_ID = "device_id"
 
+    @SuppressLint("HardwareIds")
     fun getDeviceId(context: Context): String {
         val sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         var id = sp.getString(KEY_DEVICE_ID, null)
         if (id.isNullOrBlank()) {
             val tag = (Build.MODEL ?: "android").replace(Regex("[^A-Za-z0-9_-]"), "").take(8)
-            val rand = UUID.randomUUID().toString().replace("-", "").take(8)
-            id = "${tag}_${rand}"
+            val androidId = runCatching {
+                Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+            }.getOrNull()?.replace(Regex("[^A-Za-z0-9]"), "").orEmpty()
+            val suffix = if (androidId.length >= 4) {
+                androidId.takeLast(8)
+            } else {
+                UUID.randomUUID().toString().replace("-", "").take(8)
+            }
+            id = "${tag}_${suffix}"
             sp.edit().putString(KEY_DEVICE_ID, id).apply()
         }
         return id
