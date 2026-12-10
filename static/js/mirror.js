@@ -309,6 +309,7 @@ class Mirror {
       this.width = w; this.height = h;
       this.canvas.width = w; this.canvas.height = h;
     }
+    this._focusIme();
     if (this.opts.onReady) this.opts.onReady();
   }
 
@@ -431,6 +432,7 @@ class Mirror {
         if (this.closed) return;
         if (this.cropMode) { this._cropStart(e); return; }
         if (this.fallback) return;
+        e.preventDefault();
         try { cv.setPointerCapture(e.pointerId); } catch (err) { /* 捕获失败不丢弃手势 */ }
         const { nx, ny } = this._norm(e);
         startGesture(nx, ny);
@@ -449,6 +451,7 @@ class Mirror {
         if (this.closed) return;
         if (this.cropMode) { this._cropStart(e); return; }
         if (this.fallback) return;
+        e.preventDefault();
         const { nx, ny } = this._norm(e);
         startGesture(nx, ny);
         Diag.press('mouse');
@@ -575,6 +578,44 @@ class Mirror {
         this.key(mapped);
       }
     }, optSig);
+
+    const isOtherEditable = (el) => {
+      if (!el || el === ime) return false;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
+    };
+    const isMirrorVisible = () => !this.closed && this.canvas && this.canvas.offsetParent !== null;
+
+    document.addEventListener('keydown', (e) => {
+      if (!isMirrorVisible() || e.target === ime || isOtherEditable(document.activeElement)) return;
+      if (e.isComposing || this._imeComposing) return;
+      this.ensureAudioContext();
+      if (e.key === 'Escape' || e.ctrlKey || e.metaKey) return;
+      const mapped = keyMap[e.key];
+      if (mapped) {
+        e.preventDefault();
+        this._flushKeyBuf();
+        this.key(mapped);
+        this._focusIme();
+        return;
+      }
+      if (e.key && e.key.length === 1 && !e.altKey) {
+        e.preventDefault();
+        queueText(e.key);
+        this._focusIme();
+      }
+    }, optSig);
+
+    document.addEventListener('paste', (e) => {
+      if (!isMirrorVisible() || e.target === ime || isOtherEditable(document.activeElement)) return;
+      e.preventDefault();
+      const clip = e.clipboardData ? e.clipboardData.getData('text') : '';
+      if (clip) {
+        this._flushKeyBuf();
+        this.sendText(clip);
+        this._focusIme();
+      }
+    }, optSig);
   }
   _endGesture(e) {
     const g = this._gesture; this._gesture = null;
@@ -593,6 +634,7 @@ class Mirror {
       this.inject('tap', p);
       this._record(Object.assign({ type: 'tap' }, p));
     }
+    setTimeout(() => this._focusIme(), 0);
   }
 
   // 框选模式：拖出矩形 -> 回调 onCrop(设备坐标系的矩形)
