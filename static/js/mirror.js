@@ -154,6 +154,7 @@ class Mirror {
     this.cropMode = false;
     this._crop = null;
     this._inputAbort = null;
+    this._needKeyFrame = false;
   }
 
   targets() {
@@ -261,8 +262,11 @@ class Mirror {
     if (!this.configured || !this.decoder || this.decoder.state !== 'configured') {
       this.dropped++; return;
     }
-    // 解码积压时跳非关键帧（保证画面延迟有界）
-    if (this.decoder.decodeQueueSize > 12 && !key) {
+    // 解码积压时跳 P 帧并等下一关键帧（保持低延迟且不破坏 GOP 参考链）
+    if (key) {
+      this._needKeyFrame = false;
+    } else if (this._needKeyFrame || this.decoder.decodeQueueSize > 3) {
+      this._needKeyFrame = true;
       this.dropped++;
       return;
     }
@@ -293,6 +297,7 @@ class Mirror {
     const codec = 'avc1.' + [...sps.slice(1, 4)].map(b => b.toString(16).padStart(2, '0')).join('');
     if (this.decoder) { try { this.decoder.close(); } catch (e) {} }
     this.configured = false;
+    this._needKeyFrame = true;
     try {
       // WebCodecs: 构造函数只接受 init; 配置必须通过 configure() 单独调用
       this.decoder = new VideoDecoder({

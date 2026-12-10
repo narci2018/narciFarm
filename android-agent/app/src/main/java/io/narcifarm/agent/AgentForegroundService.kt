@@ -126,7 +126,8 @@ class AgentForegroundService : Service() {
                             streamer = ScreenStreamer(
                                 projection = mediaProjection!!,
                                 onPacket = { pkt -> wsClient?.sendBinary(pkt) },
-                                onLog = { msg -> pushLog(msg) }
+                                onLog = { msg -> pushLog(msg) },
+                                getQueueBytes = { wsClient?.queueSize() ?: 0L }
                             )
                             pushLog("[perm] 实时投屏权限已就绪")
                             if (isConnected) wsClient?.sendJson(buildMetaPayload("ping"))
@@ -261,8 +262,8 @@ class AgentForegroundService : Service() {
                         rawW,
                         rawH,
                         dpi,
-                        params.optInt("max_size", 1440),
-                        params.optInt("bitrate", 8_000_000),
+                        params.optInt("max_size", 1280),
+                        params.optInt("bitrate", 3_500_000),
                         params.optInt("fps", 30)
                     )
                     data.put("width", w)

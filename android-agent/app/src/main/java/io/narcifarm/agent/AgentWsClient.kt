@@ -119,6 +119,8 @@ class AgentWsClient(
         return ws?.send(obj.toString()) == true
     }
 
+    fun queueSize(): Long = ws?.queueSize() ?: 0L
+
     fun sendBinary(bytes: ByteArray): Boolean {
         return ws?.send(bytes.toByteString(0, bytes.size)) == true
     }

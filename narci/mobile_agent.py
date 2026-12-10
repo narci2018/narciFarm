@@ -21,9 +21,9 @@ from .events import bus
 PREFIX = "apk:"
 
 QUALITY_PRESETS = {
-    "high": {"max_size": 1920, "bitrate": 12_000_000, "fps": 30},
-    "medium": {"max_size": 1440, "bitrate": 8_000_000, "fps": 30},
-    "low": {"max_size": 960, "bitrate": 3_000_000, "fps": 24},
+    "high": {"max_size": 1600, "bitrate": 6_000_000, "fps": 30},
+    "medium": {"max_size": 1280, "bitrate": 3_500_000, "fps": 30},
+    "low": {"max_size": 720, "bitrate": 1_500_000, "fps": 24},
 }
 
 
@@ -80,6 +80,8 @@ class MobileSession:
         self._stream_active = False
         self.stream_width: int = 0
         self.stream_height: int = 0
+        self._last_snap_bytes: Optional[bytes] = None
+        self._last_snap_at: float = 0.0
         self.closed = False
 
     def update_meta(self, data: dict) -> None:
@@ -159,13 +161,50 @@ class MobileSession:
         if fut and not fut.done():
             fut.set_result(msg)
 
-    def _fanout(self, frame: tuple[str, Any]) -> None:
+    def _fanout(self, frame: tuple[str, Any], *, is_key: bool = False, is_config: bool = False) -> None:
         for q in list(self._subscribers):
-            if q.full():
-                with contextlib.suppress(asyncio.QueueEmpty):
-                    q.get_nowait()
-            with contextlib.suppress(asyncio.QueueFull):
-                q.put_nowait(frame)
+            if is_config:
+                if q.full():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        q.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    q.put_nowait(frame)
+                continue
+
+            if is_key:
+                # 新关键帧抵达时若积压 >=3 帧，清空旧视频帧跳回 LIVE，并保留最后一份 config (0x03)
+                if q.qsize() >= 3:
+                    saved_cfg = None
+                    while not q.empty():
+                        try:
+                            item = q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        if (
+                            isinstance(item, tuple)
+                            and len(item) == 2
+                            and item[0] == "bytes"
+                            and isinstance(item[1], (bytes, bytearray))
+                            and len(item[1]) > 0
+                            and item[1][0] == 0x03
+                        ):
+                            saved_cfg = item
+                    if saved_cfg is not None:
+                        with contextlib.suppress(asyncio.QueueFull):
+                            q.put_nowait(saved_cfg)
+                    elif self.codec_config is not None:
+                        with contextlib.suppress(asyncio.QueueFull):
+                            q.put_nowait(("bytes", self.codec_config))
+                if q.full():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        q.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    q.put_nowait(frame)
+            else:
+                # 队列满时不顶掉队头关键帧，而是直接丢弃新 P 帧，等待下一个关键帧恢复
+                if not q.full():
+                    with contextlib.suppress(asyncio.QueueFull):
+                        q.put_nowait(frame)
 
     def on_binary(self, data: bytes) -> None:
         if not data:
@@ -174,13 +213,14 @@ class MobileSession:
         ftype = data[0]
         if ftype == 0x03:
             self.codec_config = data
-            self._fanout(("bytes", data))
+            self._fanout(("bytes", data), is_config=True)
         elif ftype == 0x01:
             self._frame_times.append(self.last_seen)
-            self._fanout(("bytes", data))
+            is_key = len(data) >= 2 and data[1] == 1
+            self._fanout(("bytes", data), is_key=is_key)
 
     async def subscribe(self, quality: str = "medium") -> asyncio.Queue:
-        q: asyncio.Queue = asyncio.Queue(maxsize=60)
+        q: asyncio.Queue = asyncio.Queue(maxsize=15)
         self._subscribers.add(q)
         if self.codec_config is not None:
             with contextlib.suppress(asyncio.QueueFull):
@@ -335,14 +375,25 @@ class MobileHub:
         await self.require(serial).call("key", {"keycode": int(keycode)}, timeout=10.0)
 
     async def screenshot_bytes(self, serial: str, timeout: float = 20.0) -> bytes:
-        data = await self.require(serial).call("screenshot", {}, timeout=timeout)
+        sess = self.require(serial)
+        # 实时投屏推流中，若后台总览轮询拉快照，直接返回 15 秒内缓存避免大 PNG 阻塞视频 WebSocket
+        if (
+            sess._stream_active
+            and sess._last_snap_bytes is not None
+            and (time.time() - sess._last_snap_at) < 15.0
+        ):
+            return sess._last_snap_bytes
+        data = await sess.call("screenshot", {}, timeout=timeout)
         b64 = data.get("png_b64") or ""
         if not b64:
             raise MobileAgentError(f"[{serial}] 伴侣 APK 未返回截图数据（需 Android 11+ 无障碍或开启录屏权限）")
         try:
-            return base64.b64decode(b64)
+            raw = base64.b64decode(b64)
         except Exception as e:
             raise MobileAgentError(f"[{serial}] 解码截图失败: {e}")
+        sess._last_snap_bytes = raw
+        sess._last_snap_at = time.time()
+        return raw
 
     async def dump_xml(self, serial: str, timeout: float = 20.0) -> str:
         data = await self.require(serial).call("hierarchy", {}, timeout=timeout)

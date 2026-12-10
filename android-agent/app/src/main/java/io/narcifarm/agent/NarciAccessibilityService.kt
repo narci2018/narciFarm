@@ -22,6 +22,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class NarciAccessibilityService : AccessibilityService() {
@@ -36,6 +37,7 @@ class NarciAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val gestureLock = Any()
+    private val snapExecutor = Executors.newSingleThreadExecutor()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -57,6 +59,7 @@ class NarciAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         instance = null
+        snapExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -286,18 +289,28 @@ class NarciAccessibilityService : AccessibilityService() {
         var png: ByteArray? = null
         takeScreenshot(
             Display.DEFAULT_DISPLAY,
-            mainExecutor,
+            snapExecutor,
             object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
                     try {
                         val hw = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
                         if (hw != null) {
                             val sw = hw.copy(Bitmap.Config.ARGB_8888, false)
-                            val baos = ByteArrayOutputStream()
-                            sw.compress(Bitmap.CompressFormat.PNG, 92, baos)
-                            png = baos.toByteArray()
-                            sw.recycle()
                             hw.recycle()
+                            val maxEdge = maxOf(sw.width, sw.height)
+                            val outBmp = if (maxEdge > 960) {
+                                val ratio = 960f / maxEdge.toFloat()
+                                val tw = (sw.width * ratio).toInt().coerceAtLeast(180)
+                                val th = (sw.height * ratio).toInt().coerceAtLeast(180)
+                                Bitmap.createScaledBitmap(sw, tw, th, true)
+                            } else {
+                                sw
+                            }
+                            if (outBmp !== sw) sw.recycle()
+                            val baos = ByteArrayOutputStream()
+                            outBmp.compress(Bitmap.CompressFormat.PNG, 85, baos)
+                            png = baos.toByteArray()
+                            outBmp.recycle()
                         }
                         screenshot.hardwareBuffer.close()
                     } catch (_: Throwable) {
@@ -311,7 +324,7 @@ class NarciAccessibilityService : AccessibilityService() {
                 }
             }
         )
-        latch.await(6000, TimeUnit.MILLISECONDS)
+        latch.await(5000, TimeUnit.MILLISECONDS)
         return png
     }
 }
