@@ -18,10 +18,12 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
 import urllib.parse
+import zipfile
 import xml.etree.ElementTree as ET
 from collections import deque
 from pathlib import Path
@@ -31,7 +33,7 @@ import httpx
 from PIL import Image
 
 from . import db
-from .config import BASE_DIR
+from .config import BASE_DIR, WRITABLE_DIR
 from .events import bus
 
 PREFIX = "ios:"
@@ -215,12 +217,18 @@ def _encode_png_to_jpeg(png_bytes: bytes, quality: int = 50, scale: int = 75) ->
 
 
 def _find_tool_binary(names: tuple[str, ...]) -> Optional[str]:
-    tools_ios = BASE_DIR / "tools" / "ios"
+    search_dirs = [
+        WRITABLE_DIR / "tools" / "ios",
+        BASE_DIR / "tools" / "ios",
+        BASE_DIR / "build_stage" / "ios",
+    ]
+    for d in search_dirs:
+        if d.is_dir():
+            for name in names:
+                cand = d / name
+                if cand.exists():
+                    return str(cand)
     for name in names:
-        if tools_ios.is_dir():
-            cand = tools_ios / name
-            if cand.exists():
-                return str(cand)
         hit = shutil.which(name)
         if hit:
             return hit
@@ -230,6 +238,57 @@ def _find_tool_binary(names: tuple[str, ...]) -> Optional[str]:
 def _python_module_exists(mod: str) -> bool:
     import importlib.util
     return importlib.util.find_spec(mod) is not None
+
+
+async def install_go_ios() -> dict[str, Any]:
+    """一键下载官方 go-ios 到 WRITABLE_DIR/tools/ios（免用户手动配置环境变量）。"""
+    if sys.platform == "win32":
+        asset_name, bin_name = "go-ios-win.zip", "ios.exe"
+    elif sys.platform == "darwin":
+        asset_name, bin_name = "go-ios-mac.zip", "ios"
+    else:
+        asset_name, bin_name = "go-ios-linux.zip", "ios"
+
+    target_dir = WRITABLE_DIR / "tools" / "ios"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_bin = target_dir / bin_name
+
+    dl_url = f"https://github.com/danielpaulus/go-ios/releases/download/v1.3.2/{asset_name}"
+    version = "v1.3.2"
+    async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
+        with contextlib.suppress(Exception):
+            rel = await client.get(
+                "https://api.github.com/repos/danielpaulus/go-ios/releases/latest",
+                headers={"User-Agent": "narciFarm"},
+                timeout=8.0,
+            )
+            if rel.status_code == 200:
+                rdata = rel.json()
+                version = str(rdata.get("tag_name") or version)
+                for a in rdata.get("assets") or []:
+                    if a.get("name") == asset_name and a.get("browser_download_url"):
+                        dl_url = str(a["browser_download_url"])
+                        break
+
+        resp = await client.get(dl_url, headers={"User-Agent": "narciFarm"})
+        if resp.status_code >= 400:
+            raise IosBridgeError(f"下载 go-ios 失败 (HTTP {resp.status_code}): {dl_url}")
+        zip_bytes = resp.content
+
+    extracted = False
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        for member in zf.infolist():
+            fname = Path(member.filename).name
+            if not member.is_dir() and fname == bin_name:
+                target_bin.write_bytes(zf.read(member.filename))
+                extracted = True
+                break
+    if not extracted:
+        raise IosBridgeError(f"下载压缩包中未找到 {bin_name}")
+    if sys.platform != "win32":
+        target_bin.chmod(target_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    bus.info(f"go-ios ({version}) 已安装到 {target_bin}")
+    return {"ok": True, "path": str(target_bin), "version": version}
 
 
 def detect_toolchains() -> dict[str, Any]:
@@ -1145,14 +1204,26 @@ class IosHub:
                     p.terminate()
             raise
 
-    async def scan_lan(self, hosts: list[str], timeout: float = 1.2) -> list[dict[str, Any]]:
+    async def scan_lan(self, hosts: list[str], timeout: float = 1.0) -> list[dict[str, Any]]:
         """并发扫描局域网内的 WDA (:8100) 与 DeviceKit (:12004) 节点并自动接入。"""
-        sem = asyncio.Semaphore(64)
+        sem = asyncio.Semaphore(128)
         found: list[dict[str, Any]] = []
+
+        async def _tcp_open(ip: str, port: int) -> bool:
+            try:
+                _r, w = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=0.35)
+                w.close()
+                with contextlib.suppress(Exception):
+                    await w.wait_closed()
+                return True
+            except Exception:
+                return False
 
         async def _probe_host(client: httpx.AsyncClient, ip: str) -> None:
             async with sem:
                 for port, proto in ((8100, "wda"), (12004, "devicekit")):
+                    if not await _tcp_open(ip, port):
+                        continue
                     url = f"http://{ip}:{port}"
                     path = "/status" if proto == "wda" else "/health"
                     try:

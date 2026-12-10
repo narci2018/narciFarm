@@ -621,6 +621,7 @@
     const apkDlLink = document.getElementById('apk-download-link');
     const apkConnList = document.getElementById('apk-connected-list');
     const iosToolchainChips = document.getElementById('ios-toolchain-chips');
+    const iosInstallGoIosBtn = document.getElementById('ios-install-goios');
     const iosUsbSel = document.getElementById('ios-usb-select');
     const iosUsbRefreshBtn = document.getElementById('ios-usb-refresh');
     const iosUsbStartWdaChk = document.getElementById('ios-usb-start-wda');
@@ -759,6 +760,9 @@
           API.get('/api/ios/usb').catch(() => null),
         ]);
         const tc = (usb && usb.toolchains) || (st && st.toolchains) || {};
+        if (iosInstallGoIosBtn) {
+          iosInstallGoIosBtn.classList.toggle('hidden', !!tc.go_ios);
+        }
         if (iosToolchainChips) {
           const items = [
             ['go-ios', !!tc.go_ios],
@@ -1017,6 +1021,24 @@
     }
 
     if (iosUsbRefreshBtn) iosUsbRefreshBtn.onclick = refreshIosTabData;
+
+    if (iosInstallGoIosBtn) {
+      iosInstallGoIosBtn.onclick = async () => {
+        iosInstallGoIosBtn.disabled = true;
+        iosInstallGoIosBtn.textContent = '下载中...';
+        try {
+          const r = await API.post('/api/ios/install_go_ios', {});
+          showResult(`go-ios (${r.version || ''}) 安装成功: ${r.path}`);
+          if (typeof toast === 'function') toast('go-ios 已就绪，请插上 USB 刷新检测', 'ok', 5000);
+          await refreshIosTabData();
+        } catch (e) {
+          showResult(`下载 go-ios 失败: ${e.message || e}`);
+        } finally {
+          iosInstallGoIosBtn.disabled = false;
+          iosInstallGoIosBtn.textContent = '一键下载 go-ios';
+        }
+      };
+    }
 
     if (iosUsbAttachBtn) {
       iosUsbAttachBtn.onclick = async () => {

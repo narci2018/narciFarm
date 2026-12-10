@@ -30,6 +30,10 @@ datas = [
 adb_stage = os.path.join("build_stage", "adb")
 if os.path.isdir(adb_stage):
     datas.append((adb_stage, os.path.join("tools", "adb")))
+# iOS 工具链 (go-ios) 放进 build_stage/ios 即随 exe 自动内置
+ios_stage = os.path.join("build_stage", "ios")
+if os.path.isdir(ios_stage):
+    datas.append((ios_stage, os.path.join("tools", "ios")))
 
 hiddenimports = [
     "uvicorn.logging",

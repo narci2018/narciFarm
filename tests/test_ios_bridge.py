@@ -328,3 +328,22 @@ def test_ios_persistence_and_delete_device(api, monkeypatch):
     finally:
         for s in list(ios_hub.sessions()):
             tc.post("/api/ios/disconnect", json={"serial": s.serial}, headers=headers)
+
+
+def test_ios_scan_lan_auto_and_invalid_cidr(api, monkeypatch):
+    tc, headers = api
+    monkeypatch.setattr(adb, "detect_local_cidrs", lambda: ["192.0.2.0/29"])
+    monkeypatch.setattr(adb, "get_local_ipv4s", lambda: {"127.0.0.1", "192.0.2.1"})
+
+    async def _fake_scan_lan(hosts, timeout=1.0):
+        assert len(hosts) > 0
+        return []
+
+    monkeypatch.setattr(ios_hub, "scan_lan", _fake_scan_lan)
+
+    r_auto = tc.post("/api/ios/scan_lan", json={"cidr": "auto"}, headers=headers)
+    assert r_auto.status_code == 200 and r_auto.json()["ok"] is True
+    assert r_auto.json()["scanned"] > 0
+
+    r_bad = tc.post("/api/ios/scan_lan", json={"cidr": "not-a-cidr"}, headers=headers)
+    assert r_bad.status_code == 400

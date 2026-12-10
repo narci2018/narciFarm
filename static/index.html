@@ -1371,10 +1371,18 @@
       </div>
 
       <div class="lan-pane hidden" data-lanpane="ios">
-        <div class="hint">支持通过 <b>WebDriverAgent (WDA)</b> 或 <b>DeviceKit-iOS</b> 控制真机 iPhone / iPad，兼容 USB（<code>go-ios</code> / <code>tidevice</code> / <code>pymobiledevice3</code> / <code>iproxy</code>）与 Wi-Fi 隧道直连。</div>
+        <div class="ios-guide-box">
+          <b>Windows / 跨平台接入三步走：</b>
+          1) 确保本机已装 Apple 驱动（微软商店装 <b>Apple Devices</b> 或 iTunes）且下方 <code class="mono">go-ios</code> 显示可用（已内置或点击右侧一键下载）；
+          2) iPhone <b>设置 -&gt; 隐私与安全性 -&gt; 开发者模式</b>开启并安装签名好的 <b>WebDriverAgent (WDA)</b>（或使用 Mac 上的 DeviceKit-iOS）；
+          3) 插上 USB 线信任此电脑，选下方设备点 <b>「USB 转发并接入」</b>（已手动运行 WDA 可不勾选自动拉起）。
+        </div>
 
-        <div class="lan-section" style="margin-top:10px">
-          <div class="field-label">本机 iOS USB 工具链状态</div>
+        <div class="lan-section" style="margin-top:8px">
+          <div class="lan-row" style="justify-content:space-between">
+            <div class="field-label" style="margin:0">本机 iOS USB 工具链状态</div>
+            <button id="ios-install-goios" type="button" class="btn small">一键下载 go-ios</button>
+          </div>
           <div id="ios-toolchain-chips" class="lan-chips"></div>
         </div>
 
@@ -1397,7 +1405,7 @@
 
         <div class="lan-section lan-divider" style="margin-top:10px">
           <div class="field-label">网络 / 转发端点直连（WDA 8100 / DeviceKit 12004）</div>
-          <div class="lan-pair-grid">
+          <div class="ios-connect-grid">
             <div>
               <label class="field-label" for="ios-proto-select">协议类型</label>
               <select id="ios-proto-select">

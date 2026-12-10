@@ -21,7 +21,7 @@ from .config import (CAPTURES_DIR, DATA_DIR, DEVICE_REFRESH_INTERVAL, HOST,
                      MAX_FPS, MAX_SIZE, PORT, PUBLISH_TEMPLATES_DIR,
                      SNAPSHOT_INTERVAL, STATIC_DIR, UPLOADS_DIR, VIDEO_BITRATE)
 from .events import bus
-from .ios_bridge import detect_toolchains, discover_usb_devices, ios_hub
+from .ios_bridge import detect_toolchains, discover_usb_devices, install_go_ios, ios_hub
 from .mobile_agent import mobile_hub
 from .scrcpy_client import ScrcpyClient, ScrcpyClientError, ensure_jar_pushed, hub
 from .scrcpy_protocol import encode_set_clipboard, encode_set_display_power
@@ -422,12 +422,27 @@ async def api_ios_disconnect(body: dict = None):
     return {"ok": removed, "serial": serial}
 
 
+@app.post("/api/ios/install_go_ios")
+async def api_ios_install_go_ios():
+    try:
+        return await install_go_ios()
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+
 @app.post("/api/ios/scan_lan")
 async def api_ios_scan_lan(body: dict = None):
     body = body or {}
-    cidr_spec = str(body.get("cidr") or "auto").strip() or "auto"
+    raw_cidr = str(body.get("cidr") or "auto").strip()
+    is_auto = not raw_cidr or raw_cidr.lower() == "auto"
+    cidr_spec = ",".join(adb.detect_local_cidrs()) if is_auto else raw_cidr
+    if not cidr_spec:
+        return {"ok": True, "scanned": 0, "found": []}
     local_ips = adb.get_local_ipv4s()
-    hosts = adb._expand_cidr_hosts(cidr_spec, max_hosts_per_net=512)
+    try:
+        hosts = adb._expand_cidr_hosts(cidr_spec, max_hosts_per_net=512)
+    except ValueError as e:
+        raise HTTPException(400, f"网段格式无效: {e}")
     hosts = [h for h in hosts if h not in local_ips]
     if not hosts:
         return {"ok": True, "scanned": 0, "found": []}
