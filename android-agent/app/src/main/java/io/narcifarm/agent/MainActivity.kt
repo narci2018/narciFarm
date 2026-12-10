@@ -9,11 +9,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.PowerManager
-import android.provider.Settings
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
@@ -37,7 +34,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLogs: TextView
 
     private val logLines = ArrayDeque<String>(60)
-    private var wizardActive = false
 
     private val qrLauncher = registerForActivityResult(ScanContract()) { res ->
         val raw = res?.contents ?: return@registerForActivityResult
@@ -114,29 +110,29 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btn_perm_a11y).setOnClickListener {
-            wizardActive = false
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            PermissionHelper.openAccessibilitySettings(this)
         }
 
         findViewById<Button>(R.id.btn_perm_app_details).setOnClickListener {
-            wizardActive = false
-            openAppDetailsSettings()
+            PermissionHelper.openAppDetails(this)
         }
 
         findViewById<Button>(R.id.btn_perm_proj).setOnClickListener {
-            wizardActive = false
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             projLauncher.launch(mpm.createScreenCaptureIntent())
         }
 
         findViewById<Button>(R.id.btn_perm_bat).setOnClickListener {
-            wizardActive = false
-            openBatterySettings()
+            PermissionHelper.openBatteryIgnorePopup(this)
+        }
+
+        findViewById<Button>(R.id.btn_perm_autostart).setOnClickListener {
+            val msg = PermissionHelper.openOemAutoStart(this)
+            appendLog("[oem] $msg")
         }
 
         findViewById<Button>(R.id.btn_perm_wizard).setOnClickListener {
-            wizardActive = true
-            runPermissionWizard()
+            startActivity(Intent(this, PermissionWizardActivity::class.java))
         }
 
         btnConnectToggle.setOnClickListener {
@@ -188,11 +184,6 @@ class MainActivity : AppCompatActivity() {
         }
         refreshPermissions()
         updateConnectionUi(AgentForegroundService.currentState)
-        if (wizardActive) {
-            window.decorView.postDelayed({
-                if (wizardActive) runPermissionWizard()
-            }, 350)
-        }
     }
 
     override fun onPause() {
@@ -200,66 +191,16 @@ class MainActivity : AppCompatActivity() {
         try { unregisterReceiver(statusReceiver) } catch (_: Throwable) {}
     }
 
-    private fun openAppDetailsSettings() {
-        try {
-            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                data = Uri.parse("package:$packageName")
-            })
-        } catch (_: Throwable) {}
-    }
-
-    private fun runPermissionWizard() {
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-            appendLog("[wizard] 第 1 步: 请求后台保活白名单")
-            openBatterySettings()
-            return
-        }
-        if (!AgentForegroundService.projectionGranted) {
-            appendLog("[wizard] 第 2 步: 请求实时投屏授权")
-            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            projLauncher.launch(mpm.createScreenCaptureIntent())
-            return
-        }
-        if (!NarciAccessibilityService.isRunning()) {
-            wizardActive = false
-            appendLog("[wizard] 第 3 步: 请开启「narciFarm 远控代理」无障碍开关")
-            Toast.makeText(
-                this,
-                "请开启「narciFarm 远控代理」无障碍；若置灰请先点“受限设置”右上角允许",
-                Toast.LENGTH_LONG
-            ).show()
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            return
-        }
-        wizardActive = false
-        appendLog("[wizard] 三项权限已全部就绪")
-        Toast.makeText(this, "三项权限已全部就绪", Toast.LENGTH_SHORT).show()
-    }
-
-    @SuppressLint("BatteryLife")
-    private fun openBatterySettings() {
-        try {
-            val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                data = Uri.parse("package:$packageName")
-            }
-            startActivity(i)
-        } catch (_: Throwable) {
-            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-        }
-    }
-
     private fun refreshPermissions() {
-        val a11yOn = NarciAccessibilityService.isRunning()
+        val a11yOn = PermissionHelper.isAccessibilityEnabled()
         tvPermA11y.text = if (a11yOn) "无障碍控制: 已开启" else "无障碍控制: 未开启（必填）"
         tvPermA11y.setTextColor(getColor(if (a11yOn) R.color.status_ok else R.color.status_warn))
 
-        val projOn = AgentForegroundService.projectionGranted
+        val projOn = PermissionHelper.isProjectionGranted()
         tvPermProj.text = if (projOn) "实时投屏授权: 已授权" else "实时投屏授权: 未授权（投屏必选）"
         tvPermProj.setTextColor(getColor(if (projOn) R.color.status_ok else R.color.status_warn))
 
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val batOk = pm.isIgnoringBatteryOptimizations(packageName)
+        val batOk = PermissionHelper.isBatteryIgnored(this)
         tvPermBat.text = if (batOk) "后台保活白名单: 已开启" else "后台保活白名单: 未开启（建议）"
         tvPermBat.setTextColor(getColor(if (batOk) R.color.status_ok else R.color.ink_muted))
     }
