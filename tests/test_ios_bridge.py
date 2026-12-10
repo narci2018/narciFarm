@@ -390,3 +390,148 @@ def test_discover_unpaired_usb_and_pair_endpoint(api, monkeypatch):
 
     r_p2 = tc.post("/api/ios/usb_pair", json={"udid": "00008101001869990283001E"}, headers=headers)
     assert r_p2.status_code == 200 and r_p2.json()["ok"] is True
+
+
+def test_repackage_wda_zip_to_ipa(tmp_path):
+    import io
+    import zipfile
+    from narci.ios_bridge import _repackage_wda_zip_to_ipa
+
+    src_buf = io.BytesIO()
+    with zipfile.ZipFile(src_buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("WebDriverAgentRunner-Runner.app/Info.plist", b"<plist/>")
+        z.writestr("WebDriverAgentRunner-Runner.app/WebDriverAgentRunner-Runner", b"\xcf\xfa\xed\xfe")
+
+    dest_ipa = tmp_path / "WebDriverAgentRunner.ipa"
+    cnt = _repackage_wda_zip_to_ipa(src_buf.getvalue(), dest_ipa)
+    assert cnt == 2 and dest_ipa.is_file()
+    with zipfile.ZipFile(dest_ipa) as out_z:
+        names = set(out_z.namelist())
+        assert "Payload/WebDriverAgentRunner-Runner.app/Info.plist" in names
+        assert "Payload/WebDriverAgentRunner-Runner.app/WebDriverAgentRunner-Runner" in names
+
+
+def test_prepare_ios18_device_and_builtin_signer_endpoints(api, monkeypatch, tmp_path):
+    tc, headers = api
+    from narci import ios_bridge
+
+    fake_ipa = tmp_path / "WebDriverAgentRunner.ipa"
+    fake_ipa.write_bytes(b"PK\x03\x04dummy")
+    monkeypatch.setattr(ios_bridge, "_find_tool_binary", lambda names: names[0])
+    monkeypatch.setattr(ios_bridge, "_find_ios_asset", lambda fn: str(fake_ipa))
+
+    async def _fake_cli(cmd, timeout=8.0):
+        sub = cmd[1] if len(cmd) > 1 else ""
+        if sub == "info":
+            return 0, '{"DeviceName":"iPhone 16","ProductType":"iPhone17,1","ProductVersion":"18.7.8"}', ""
+        if sub == "tunnel" and len(cmd) > 2 and cmd[2] == "ls":
+            return 0, "{}", ""
+        if sub == "image":
+            return 0, "mounted ok", ""
+        if sub == "devmode":
+            return 0, '{"enabled":true}', ""
+        return 0, "", ""
+
+    monkeypatch.setattr(ios_bridge, "_run_cli", _fake_cli)
+
+    r_prep = tc.post("/api/ios/prepare_device", json={"udid": "UDID-IOS18"}, headers=headers)
+    assert r_prep.status_code == 200
+    pj = r_prep.json()
+    assert pj["ok"] is True and pj["ios_version"] == "18.7.8" and pj["devmode_enabled"] is True
+
+    # 模拟 Apple ID 登录 -> 2FA -> 签名安装 WDA
+    logged_in = {"email": None}
+
+    class _FakeStdin:
+        def __init__(self, q):
+            self._q = q
+            self.written: list[str] = []
+
+        def write(self, data: bytes) -> None:
+            self.written.append(data.decode("utf-8"))
+            self._q.put_nowait("prompt_done")
+
+        async def drain(self) -> None:
+            return None
+
+    class _FakeStdout:
+        def __init__(self, chunks: list[bytes], gate: asyncio.Queue = None):
+            self._chunks = list(chunks)
+            self._gate = gate
+
+        async def read(self, _n: int = -1) -> bytes:
+            if not self._chunks and self._gate is not None:
+                await self._gate.get()
+                return b""
+            if not self._chunks:
+                return b""
+            return self._chunks.pop(0)
+
+    class _FakeProc:
+        def __init__(self, chunks: list[bytes], rc: int = 0, email_on_finish: str = ""):
+            self._q = asyncio.Queue()
+            self.stdin = _FakeStdin(self._q)
+            self.stdout = _FakeStdout(chunks, self._q if chunks and b"code" in b"".join(chunks).lower() else None)
+            self.returncode = None
+            self._final_rc = rc
+            self._email_on_finish = email_on_finish
+
+        async def wait(self) -> int:
+            self.returncode = self._final_rc
+            if self._email_on_finish and self._final_rc == 0:
+                logged_in["email"] = self._email_on_finish
+            return self._final_rc
+
+        async def communicate(self):
+            rem = b"".join(self.stdout._chunks)
+            self.stdout._chunks.clear()
+            self.returncode = self._final_rc
+            return rem, b""
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    async def _fake_exec(*args, **kwargs):
+        sub = args[1] if len(args) > 1 else ""
+        if sub == "account" and len(args) > 2:
+            act = args[2]
+            if act == "list":
+                if logged_in["email"]:
+                    txt = f"[Apple] Dev {logged_in['email']} (selected)\n".encode("utf-8")
+                else:
+                    txt = b"No accounts found.\n"
+                return _FakeProc([txt], 0)
+            if act == "login":
+                email = args[4]
+                return _FakeProc([
+                    b"Enter password: ",
+                    b"Enter the code sent to your device, or type 'sms': ",
+                ], 0, email_on_finish=email)
+            if act == "logout":
+                logged_in["email"] = None
+                return _FakeProc([b"Logged out.\n"], 0)
+        if sub == "sign":
+            return _FakeProc([b"Signing...\nInstallation complete!\n"], 0)
+        return _FakeProc([b""], 0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    a0 = tc.get("/api/ios/apple_accounts", headers=headers).json()
+    assert a0["selected"] is None
+
+    l1 = tc.post("/api/ios/apple_login", json={"email": "test@icloud.com", "password": "secret"}, headers=headers)
+    assert l1.status_code == 200 and l1.json()["status"] == "need_2fa"
+    assert l1.json()["can_sms"] is True
+    lid = l1.json()["login_id"]
+
+    l2 = tc.post("/api/ios/apple_login_2fa", json={"login_id": lid, "code": "123456"}, headers=headers)
+    assert l2.status_code == 200 and l2.json()["status"] == "logged_in"
+
+    a1 = tc.get("/api/ios/apple_accounts", headers=headers).json()
+    assert a1["selected"] == "test@icloud.com"
+
+    s1 = tc.post("/api/ios/sign_install_wda", json={"udid": "UDID-IOS18"}, headers=headers)
+    assert s1.status_code == 200 and s1.json()["ok"] is True
+
+    lo = tc.post("/api/ios/apple_logout", headers=headers)
+    assert lo.status_code == 200 and lo.json()["ok"] is True

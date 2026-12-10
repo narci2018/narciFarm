@@ -622,11 +622,24 @@
     const apkConnList = document.getElementById('apk-connected-list');
     const iosToolchainChips = document.getElementById('ios-toolchain-chips');
     const iosInstallGoIosBtn = document.getElementById('ios-install-goios');
+    const iosDownloadWdaBtn = document.getElementById('ios-download-wda');
     const iosUsbSel = document.getElementById('ios-usb-select');
     const iosUsbRefreshBtn = document.getElementById('ios-usb-refresh');
     const iosUsbPairBtn = document.getElementById('ios-usb-pair');
+    const iosUsbPrepareBtn = document.getElementById('ios-usb-prepare');
     const iosUsbStartWdaChk = document.getElementById('ios-usb-start-wda');
     const iosUsbAttachBtn = document.getElementById('ios-usb-attach');
+    const iosAppleStatus = document.getElementById('ios-apple-status');
+    const iosAppleLogoutBtn = document.getElementById('ios-apple-logout');
+    const iosAppleEmailInp = document.getElementById('ios-apple-email');
+    const iosApplePassInp = document.getElementById('ios-apple-pass');
+    const iosAppleLoginBtn = document.getElementById('ios-apple-login');
+    const ios2faRow = document.getElementById('ios-2fa-row');
+    const ios2faCodeInp = document.getElementById('ios-2fa-code');
+    const ios2faSubmitBtn = document.getElementById('ios-2fa-submit');
+    const ios2faSmsBtn = document.getElementById('ios-2fa-sms');
+    const iosSignInstallBtn = document.getElementById('ios-sign-install-wda');
+    let pendingAppleLoginId = null;
     const iosProtoSel = document.getElementById('ios-proto-select');
     const iosWdaUrlInp = document.getElementById('ios-wda-url');
     const iosMjpegUrlInp = document.getElementById('ios-mjpeg-url');
@@ -756,24 +769,28 @@
 
     async function refreshIosTabData() {
       try {
-        const [st, usb] = await Promise.all([
+        const [st, usb, accts] = await Promise.all([
           API.get('/api/ios/status').catch(() => null),
           API.get('/api/ios/usb').catch(() => null),
+          API.get('/api/ios/apple_accounts').catch(() => null),
         ]);
         const tc = (usb && usb.toolchains) || (st && st.toolchains) || {};
         if (iosInstallGoIosBtn) {
           iosInstallGoIosBtn.classList.toggle('hidden', !!tc.go_ios);
         }
+        if (iosDownloadWdaBtn) {
+          iosDownloadWdaBtn.classList.toggle('hidden', !!tc.wda_ipa);
+        }
         if (iosToolchainChips) {
           const items = [
-            ['go-ios', !!tc.go_ios],
-            ['tidevice', !!tc.tidevice],
-            ['pymobiledevice3', !!tc.pymobiledevice3],
-            ['libimobiledevice', !!tc.libimobiledevice],
+            ['go-ios', !!tc.go_ios, '可用', '未安装'],
+            ['plumesign', !!tc.plumesign, '可用', '未安装'],
+            ['WDA IPA', !!tc.wda_ipa, '已内置', '未下载'],
+            ['iOS 17+ 隧道', !!tc.tunnel_running, '运行中', '待启动'],
           ];
-          iosToolchainChips.innerHTML = items.map(([label, ok]) => {
-            const stStyle = ok ? 'color:var(--accent);border-color:rgba(24,169,153,0.45);' : 'color:var(--ink-muted);opacity:0.75;';
-            return `<span class="lan-chip" style="cursor:default;${stStyle}">${label}: ${ok ? '可用' : '未安装'}</span>`;
+          iosToolchainChips.innerHTML = items.map(([label, ok, yesTxt, noTxt]) => {
+            const stStyle = ok ? 'color:var(--accent);border-color:rgba(24,169,153,0.45);' : 'color:var(--ink-muted);opacity:0.8;';
+            return `<span class="lan-chip" style="cursor:default;${stStyle}">${label}: ${ok ? yesTxt : noTxt}</span>`;
           }).join('');
         }
         const usbDevs = (usb && Array.isArray(usb.devices)) ? usb.devices : [];
@@ -788,7 +805,20 @@
           iosUsbSel.disabled = usbDevs.length === 0;
         }
         if (iosUsbPairBtn) iosUsbPairBtn.disabled = usbDevs.length === 0;
+        if (iosUsbPrepareBtn) iosUsbPrepareBtn.disabled = usbDevs.length === 0;
         if (iosUsbAttachBtn) iosUsbAttachBtn.disabled = usbDevs.length === 0;
+        if (iosSignInstallBtn) iosSignInstallBtn.disabled = usbDevs.length === 0;
+
+        if (iosAppleStatus) {
+          const sel = accts && accts.selected;
+          if (sel) {
+            iosAppleStatus.innerHTML = `已登录 Apple ID：<b style="color:var(--accent)">${sel}</b>（可直接点下方「一键签名并安装 WDA」）`;
+            if (iosAppleLogoutBtn) iosAppleLogoutBtn.classList.remove('hidden');
+          } else {
+            iosAppleStatus.textContent = '尚未登录 Apple ID：登录后可免费签名并把 WebDriverAgent 装入当前手机（密码不落盘）';
+            if (iosAppleLogoutBtn) iosAppleLogoutBtn.classList.add('hidden');
+          }
+        }
 
         const onlineIos = (st && Array.isArray(st.devices)) ? st.devices : [];
         if (iosConnList) {
@@ -1055,13 +1085,150 @@
         try {
           const r = await API.post('/api/ios/install_go_ios', {});
           showResult(`go-ios (${r.version || ''}) 安装成功: ${r.path}`);
-          if (typeof toast === 'function') toast('go-ios 已就绪，请插上 USB 刷新检测', 'ok', 5000);
+          if (typeof toast === 'function') toast('go-ios 已就绪', 'ok', 5000);
           await refreshIosTabData();
         } catch (e) {
           showResult(`下载 go-ios 失败: ${e.message || e}`);
         } finally {
           iosInstallGoIosBtn.disabled = false;
-          iosInstallGoIosBtn.textContent = '一键下载 go-ios';
+          iosInstallGoIosBtn.textContent = '下载 go-ios';
+        }
+      };
+    }
+
+    if (iosDownloadWdaBtn) {
+      iosDownloadWdaBtn.onclick = async () => {
+        iosDownloadWdaBtn.disabled = true;
+        iosDownloadWdaBtn.textContent = '准备中...';
+        try {
+          const r = await API.post('/api/ios/wda_download', {});
+          showResult(`WebDriverAgentRunner.ipa (${r.version || ''}) 已就绪: ${r.path}`);
+          if (typeof toast === 'function') toast('WDA IPA 已准备就绪', 'ok', 5000);
+          await refreshIosTabData();
+        } catch (e) {
+          showResult(`下载 WDA IPA 失败: ${e.message || e}`);
+        } finally {
+          iosDownloadWdaBtn.disabled = false;
+          iosDownloadWdaBtn.textContent = '准备 WDA.ipa';
+        }
+      };
+    }
+
+    if (iosUsbPrepareBtn) {
+      iosUsbPrepareBtn.onclick = async () => {
+        const udid = iosUsbSel ? iosUsbSel.value : '';
+        if (!udid) return;
+        iosUsbPrepareBtn.disabled = true;
+        iosUsbPrepareBtn.textContent = '准备隧道/镜像中...';
+        try {
+          const r = await API.post('/api/ios/prepare_device', { udid });
+          showResult(r.message || '隧道与开发者镜像已就绪');
+          if (typeof toast === 'function') toast(r.message || 'iOS 运行环境已就绪', 'ok', 6000);
+          await refreshIosTabData();
+        } catch (e) {
+          showResult(`准备环境失败: ${e.message || e}`);
+        } finally {
+          iosUsbPrepareBtn.disabled = false;
+          iosUsbPrepareBtn.textContent = '准备隧道/镜像';
+        }
+      };
+    }
+
+    if (iosAppleLoginBtn) {
+      iosAppleLoginBtn.onclick = async () => {
+        const email = (iosAppleEmailInp ? iosAppleEmailInp.value : '').trim();
+        const password = iosApplePassInp ? iosApplePassInp.value : '';
+        if (!email || !password) { showResult('请输入 Apple ID 邮箱和密码'); return; }
+        iosAppleLoginBtn.disabled = true;
+        iosAppleLoginBtn.textContent = '登录中...';
+        try {
+          const r = await API.post('/api/ios/apple_login', { email, password });
+          showResult(r.message || '请求已发送');
+          if (r.status === 'need_2fa') {
+            pendingAppleLoginId = r.login_id;
+            if (ios2faRow) ios2faRow.classList.remove('hidden');
+            if (ios2faSmsBtn) ios2faSmsBtn.classList.toggle('hidden', !r.can_sms);
+            if (ios2faCodeInp) { ios2faCodeInp.value = ''; ios2faCodeInp.focus(); }
+            if (typeof toast === 'function') toast('请输入苹果双重认证 6 位验证码', 'info', 6000);
+          } else if (r.status === 'logged_in') {
+            pendingAppleLoginId = null;
+            if (ios2faRow) ios2faRow.classList.add('hidden');
+            if (iosApplePassInp) iosApplePassInp.value = '';
+            if (typeof toast === 'function') toast(r.message || 'Apple ID 登录成功', 'ok', 5000);
+            await refreshIosTabData();
+          }
+        } catch (e) {
+          showResult(`Apple ID 登录失败: ${e.message || e}`);
+        } finally {
+          iosAppleLoginBtn.disabled = false;
+          iosAppleLoginBtn.textContent = '登录 Apple ID';
+        }
+      };
+    }
+
+    async function submitApple2fa(codeVal) {
+      if (!pendingAppleLoginId) { showResult('请先点击「登录 Apple ID」'); return; }
+      const code = String(codeVal || '').trim();
+      if (!code) { showResult('请输入 6 位验证码'); return; }
+      if (ios2faSubmitBtn) ios2faSubmitBtn.disabled = true;
+      if (ios2faSmsBtn) ios2faSmsBtn.disabled = true;
+      try {
+        const r = await API.post('/api/ios/apple_login_2fa', { login_id: pendingAppleLoginId, code });
+        showResult(r.message || '验证完成');
+        if (r.status === 'logged_in') {
+          pendingAppleLoginId = null;
+          if (ios2faRow) ios2faRow.classList.add('hidden');
+          if (iosApplePassInp) iosApplePassInp.value = '';
+          if (typeof toast === 'function') toast(r.message || 'Apple ID 登录成功', 'ok', 5000);
+          await refreshIosTabData();
+        } else if (r.status === 'need_2fa') {
+          if (ios2faCodeInp) { ios2faCodeInp.value = ''; ios2faCodeInp.focus(); }
+        }
+      } catch (e) {
+        showResult(`验证码提交失败: ${e.message || e}`);
+      } finally {
+        if (ios2faSubmitBtn) ios2faSubmitBtn.disabled = false;
+        if (ios2faSmsBtn) ios2faSmsBtn.disabled = false;
+      }
+    }
+
+    if (ios2faSubmitBtn) ios2faSubmitBtn.onclick = () => submitApple2fa(ios2faCodeInp ? ios2faCodeInp.value : '');
+    if (ios2faSmsBtn) ios2faSmsBtn.onclick = () => submitApple2fa('sms');
+
+    if (iosAppleLogoutBtn) {
+      iosAppleLogoutBtn.onclick = async () => {
+        iosAppleLogoutBtn.disabled = true;
+        try {
+          const r = await API.post('/api/ios/apple_logout', {});
+          pendingAppleLoginId = null;
+          if (ios2faRow) ios2faRow.classList.add('hidden');
+          showResult(r.message || '已退出 Apple ID');
+          await refreshIosTabData();
+        } catch (e) {
+          showResult(`退出失败: ${e.message || e}`);
+        } finally {
+          iosAppleLogoutBtn.disabled = false;
+        }
+      };
+    }
+
+    if (iosSignInstallBtn) {
+      iosSignInstallBtn.onclick = async () => {
+        const udid = iosUsbSel ? iosUsbSel.value : '';
+        if (!udid) { showResult('请先插上 USB 并选择目标 iPhone'); return; }
+        iosSignInstallBtn.disabled = true;
+        iosSignInstallBtn.textContent = '签名并安装中(约15-40秒)...';
+        showResult('正在向苹果申请个人开发者证书与描述文件，并重签名安装 WebDriverAgentRunner 到手机...');
+        try {
+          const r = await API.post('/api/ios/sign_install_wda', { udid });
+          showResult(r.message || 'WDA 安装完成');
+          if (typeof toast === 'function') toast('WDA 已签名安装到 iPhone！请到手机设置信任证书并开启开发者模式', 'ok', 8000);
+          await refreshIosTabData();
+        } catch (e) {
+          showResult(`WDA 签名安装失败: ${e.message || e}`);
+        } finally {
+          iosSignInstallBtn.disabled = false;
+          iosSignInstallBtn.textContent = '一键签名并安装 WDA';
         }
       };
     }

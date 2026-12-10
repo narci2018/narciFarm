@@ -23,6 +23,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+import uuid
 import zipfile
 import xml.etree.ElementTree as ET
 from collections import deque
@@ -33,7 +34,7 @@ import httpx
 from PIL import Image
 
 from . import db
-from .config import BASE_DIR, WRITABLE_DIR
+from .config import BASE_DIR, DATA_DIR, WRITABLE_DIR
 from .events import bus
 
 PREFIX = "ios:"
@@ -291,16 +292,125 @@ async def install_go_ios() -> dict[str, Any]:
     return {"ok": True, "path": str(target_bin), "version": version}
 
 
+def _find_ios_asset(filename: str) -> Optional[str]:
+    for d in (
+        WRITABLE_DIR / "tools" / "ios",
+        BASE_DIR / "tools" / "ios",
+        BASE_DIR / "build_stage" / "ios",
+        WRITABLE_DIR,
+    ):
+        cand = d / filename
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _repackage_wda_zip_to_ipa(zip_bytes: bytes, dest_ipa: Path) -> int:
+    """将 Appium 官方 WebDriverAgentRunner-Runner.zip 封装为标准 Payload/.../*.ipa。"""
+    dest_ipa.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as src, zipfile.ZipFile(dest_ipa, "w", zipfile.ZIP_DEFLATED) as dst:
+        for info in src.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename.lstrip("/")
+            arcname = name if name.startswith("Payload/") else f"Payload/{name}"
+            dst.writestr(arcname, src.read(info.filename))
+            count += 1
+    if count == 0:
+        raise IosBridgeError("WebDriverAgentRunner 压缩包内无有效文件")
+    return count
+
+
+async def download_wda_ipa() -> dict[str, Any]:
+    """下载 Appium 官方 WebDriverAgentRunner 并自动生成标准 .ipa。"""
+    target_ipa = WRITABLE_DIR / "tools" / "ios" / "WebDriverAgentRunner.ipa"
+    dl_url = "https://github.com/appium/WebDriverAgent/releases/download/v16.15.3/WebDriverAgentRunner-Runner.zip"
+    version = "v16.15.3"
+    async with httpx.AsyncClient(follow_redirects=True, timeout=90.0) as client:
+        with contextlib.suppress(Exception):
+            rel = await client.get(
+                "https://api.github.com/repos/appium/WebDriverAgent/releases/latest",
+                headers={"User-Agent": "narciFarm"},
+                timeout=8.0,
+            )
+            if rel.status_code == 200:
+                rdata = rel.json()
+                version = str(rdata.get("tag_name") or version)
+                for a in rdata.get("assets") or []:
+                    if a.get("name") == "WebDriverAgentRunner-Runner.zip" and a.get("browser_download_url"):
+                        dl_url = str(a["browser_download_url"])
+                        break
+        resp = await client.get(dl_url, headers={"User-Agent": "narciFarm"})
+        if resp.status_code >= 400:
+            raise IosBridgeError(f"下载 WebDriverAgent 失败 (HTTP {resp.status_code}): {dl_url}")
+        entries = _repackage_wda_zip_to_ipa(resp.content, target_ipa)
+    bus.info(f"WebDriverAgentRunner.ipa ({version}, {entries} 文件) 已准备就绪: {target_ipa}")
+    return {"ok": True, "path": str(target_ipa), "version": version, "size": target_ipa.stat().st_size}
+
+
+async def install_plumesign() -> dict[str, Any]:
+    """一键下载开源免费签名工具 plumesign（来自 claration/Impactor）。"""
+    if sys.platform == "win32":
+        asset_name, bin_name = "plumesign-windows-x86_64.exe", "plumesign.exe"
+    else:
+        asset_name, bin_name = "plumesign-linux-x86_64", "plumesign"
+    target_bin = WRITABLE_DIR / "tools" / "ios" / bin_name
+    target_bin.parent.mkdir(parents=True, exist_ok=True)
+    dl_url = f"https://github.com/claration/impactor/releases/download/v2.7.3/{asset_name}"
+    version = "v2.7.3"
+    async with httpx.AsyncClient(follow_redirects=True, timeout=90.0) as client:
+        with contextlib.suppress(Exception):
+            rel = await client.get(
+                "https://api.github.com/repos/claration/Impactor/releases/latest",
+                headers={"User-Agent": "narciFarm"},
+                timeout=8.0,
+            )
+            if rel.status_code == 200:
+                rdata = rel.json()
+                version = str(rdata.get("tag_name") or version)
+                for a in rdata.get("assets") or []:
+                    if a.get("name") == asset_name and a.get("browser_download_url"):
+                        dl_url = str(a["browser_download_url"])
+                        break
+        resp = await client.get(dl_url, headers={"User-Agent": "narciFarm"})
+        if resp.status_code >= 400:
+            raise IosBridgeError(f"下载 plumesign 失败 (HTTP {resp.status_code}): {dl_url}")
+        target_bin.write_bytes(resp.content)
+    if sys.platform != "win32":
+        target_bin.chmod(target_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    bus.info(f"plumesign ({version}) 已安装到 {target_bin}")
+    return {"ok": True, "path": str(target_bin), "version": version}
+
+
+def _is_tunnel_port_open() -> bool:
+    for port in (60105, 28100):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.15)
+            try:
+                if s.connect_ex(("127.0.0.1", port)) == 0:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def detect_toolchains() -> dict[str, Any]:
-    """探测本机可用的 iOS USB 通信与 WDA 启动工具链。"""
+    """探测本机可用的 iOS USB 通信、免费签名、WDA IPA 与隧道工具状态。"""
     go_ios = _find_tool_binary(("ios.exe", "ios"))
+    plumesign = _find_tool_binary(("plumesign.exe", "plumesign"))
+    wda_ipa = _find_ios_asset("WebDriverAgentRunner.ipa")
     idevice_id = _find_tool_binary(("idevice_id.exe", "idevice_id"))
     ideviceinfo = _find_tool_binary(("ideviceinfo.exe", "ideviceinfo"))
     iproxy = _find_tool_binary(("iproxy.exe", "iproxy"))
     pymobiledevice3 = _python_module_exists("pymobiledevice3") or bool(_find_tool_binary(("pymobiledevice3.exe", "pymobiledevice3")))
     tidevice = _python_module_exists("tidevice") or bool(_find_tool_binary(("tidevice.exe", "tidevice")))
+    tunnel_proc_alive = ios_hub._tunnel_proc is not None and ios_hub._tunnel_proc.poll() is None
     return {
         "go_ios": go_ios,
+        "plumesign": plumesign,
+        "wda_ipa": wda_ipa,
+        "tunnel_running": tunnel_proc_alive or _is_tunnel_port_open(),
         "pymobiledevice3": pymobiledevice3,
         "tidevice": tidevice,
         "libimobiledevice": bool(idevice_id and iproxy),
@@ -1087,6 +1197,8 @@ class IosHub:
 
     def __init__(self) -> None:
         self._sessions: dict[str, IosSession] = {}
+        self._tunnel_proc: Optional[subprocess.Popen] = None
+        self._tunnel_lock = asyncio.Lock()
 
     @staticmethod
     def is_ios(serial: str) -> bool:
@@ -1216,6 +1328,89 @@ class IosHub:
         bus.info(f"iOS 设备接入: {sess.serial} ({sess.model}, 协议={sess.protocol}, {sess.width}x{sess.height})")
         return sess
 
+    @staticmethod
+    def _parse_major_ios(ver: str) -> int:
+        m = re.match(r"^\s*(\d+)", str(ver or ""))
+        return int(m.group(1)) if m else 0
+
+    async def ensure_ios17_tunnel(self) -> dict[str, Any]:
+        """为 iOS 17/18+ 设备自动启动 go-ios userspace 隧道（供挂载 DDI 与拉起 WDA）。"""
+        go_ios = _find_tool_binary(("ios.exe", "ios"))
+        if not go_ios:
+            raise IosBridgeError("未找到 go-ios，请先点击「一键下载 go-ios」")
+        async with self._tunnel_lock:
+            rc, _out, _err = await _run_cli([go_ios, "tunnel", "ls"], timeout=2.5)
+            if rc == 0 or _is_tunnel_port_open():
+                return {"ok": True, "already_running": True}
+            if self._tunnel_proc is not None and self._tunnel_proc.poll() is None:
+                return {"ok": True, "already_running": True}
+
+            kwargs: dict[str, Any] = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._tunnel_proc = subprocess.Popen([go_ios, "tunnel", "start", "--userspace"], **kwargs)
+            for _ in range(12):
+                await asyncio.sleep(0.5)
+                rc2, _, _ = await _run_cli([go_ios, "tunnel", "ls"], timeout=2.0)
+                if rc2 == 0 or _is_tunnel_port_open():
+                    bus.info("go-ios iOS 17/18+ userspace 隧道已就绪")
+                    return {"ok": True, "started": True}
+            if self._tunnel_proc.poll() is not None:
+                raise IosBridgeError("go-ios tunnel start 退出，请检查驱动/权限（或以管理员权限运行 narciFarm）")
+            return {"ok": True, "started": True}
+
+    async def ensure_ddi_mounted(self, udid: str) -> dict[str, Any]:
+        """自动下载并挂载与当前 iOS 版本匹配的 Developer Disk Image (DDI)。"""
+        go_ios = _find_tool_binary(("ios.exe", "ios"))
+        if not go_ios:
+            raise IosBridgeError("未找到 go-ios")
+        ddi_dir = DATA_DIR / "ddi"
+        ddi_dir.mkdir(parents=True, exist_ok=True)
+        rc, out, err = await _run_cli(
+            [go_ios, "image", "auto", f"--basedir={ddi_dir}", f"--udid={udid}"],
+            timeout=90.0,
+        )
+        combined = f"{out}\n{err}".strip()
+        if rc == 0 or "already mounted" in combined.lower() or "personalized" in combined.lower():
+            return {"ok": True, "message": "开发者镜像 (DDI) 已挂载就绪"}
+        raise IosBridgeError(f"挂载开发者镜像 (DDI) 失败: {combined[:240]}")
+
+    async def prepare_ios_device(self, udid: str) -> dict[str, Any]:
+        """一键准备 iOS 设备运行环境：校验配对 -> 启动 iOS17/18 隧道 -> 挂载 DDI -> 检查开发者模式。"""
+        go_ios = _find_tool_binary(("ios.exe", "ios"))
+        if not go_ios:
+            raise IosBridgeError("未找到 go-ios")
+        irc, iout, _ = await _run_cli([go_ios, "info", f"--udid={udid}"], timeout=4.0)
+        if irc != 0:
+            raise IosBridgeError("该 iPhone 尚未信任配对，请先解锁手机点「触发信任配对」")
+        info = _parse_json_lines(iout) or {}
+        ios_ver = str(info.get("ProductVersion") or "")
+        major = self._parse_major_ios(ios_ver)
+
+        tunnel_res: dict[str, Any] = {"ok": True, "skipped": major < 17}
+        if major >= 17:
+            tunnel_res = await self.ensure_ios17_tunnel()
+        ddi_res = await self.ensure_ddi_mounted(udid)
+
+        devmode_enabled: Optional[bool] = None
+        drc, dout, _ = await _run_cli([go_ios, "devmode", "get", f"--udid={udid}"], timeout=5.0)
+        djson = _parse_json_lines(dout) if drc == 0 else None
+        if isinstance(djson, dict) and "enabled" in djson:
+            devmode_enabled = bool(djson["enabled"])
+
+        tip = "环境已准备完成（隧道与开发者镜像均已就绪）"
+        if devmode_enabled is False:
+            tip += "；注意手机尚未开启「开发者模式」，请在手机 设置 -> 隐私与安全性 -> 开发者模式 中开启并重启"
+        return {
+            "ok": True,
+            "udid": udid,
+            "ios_version": ios_ver,
+            "tunnel": tunnel_res,
+            "ddi": ddi_res,
+            "devmode_enabled": devmode_enabled,
+            "message": tip,
+        }
+
     async def attach_usb(self, udid: str, start_wda: bool = False) -> IosSession:
         tc = detect_toolchains()
         used = self.used_ports()
@@ -1234,10 +1429,15 @@ class IosHub:
 
         try:
             if tc["go_ios"]:
-                irc, _iout, _ierr = await _run_cli([tc["go_ios"], "info", f"--udid={udid}"], timeout=4.0)
+                irc, iout, _ierr = await _run_cli([tc["go_ios"], "info", f"--udid={udid}"], timeout=4.0)
                 if irc != 0:
                     raise IosBridgeError("该 iPhone 尚未信任此电脑，请先解锁手机点击「触发信任配对」并在手机屏幕点「信任」")
+                info = _parse_json_lines(iout) or {}
+                ios_major = self._parse_major_ios(str(info.get("ProductVersion") or ""))
                 if start_wda:
+                    if ios_major >= 17:
+                        await self.ensure_ios17_tunnel()
+                    await self.ensure_ddi_mounted(udid)
                     arc, aout, _ = await _run_cli([tc["go_ios"], "apps", f"--udid={udid}"], timeout=8.0)
                     wda_bid = ""
                     if arc == 0 and aout:
@@ -1253,7 +1453,7 @@ class IosHub:
                             if m:
                                 wda_bid = m.group(1)
                     if not wda_bid:
-                        raise IosBridgeError("手机尚未安装已签名的 WebDriverAgentRunner App，请先安装并信任证书后再拉起")
+                        raise IosBridgeError("手机尚未安装已签名的 WebDriverAgentRunner App，请先在下方登录 Apple ID 点「一键签名并安装 WDA」")
                     procs.append(subprocess.Popen([
                         tc["go_ios"], "runwda", f"--udid={udid}",
                         f"--bundleid={wda_bid}",
@@ -1351,6 +1551,10 @@ class IosHub:
         for s in list(self._sessions.values()):
             await s.close()
         self._sessions.clear()
+        if self._tunnel_proc is not None:
+            with contextlib.suppress(Exception):
+                self._tunnel_proc.terminate()
+            self._tunnel_proc = None
 
     # ---------- 对外适配接口（对齐 MobileHub / adb.py） ----------
 
@@ -1401,3 +1605,254 @@ class IosHub:
 
 
 ios_hub = IosHub()
+
+
+class _PendingAppleLogin:
+    def __init__(self, proc: Any, email: str) -> None:
+        self.proc = proc
+        self.email = email
+        self.created_at = time.time()
+
+
+class IosSignerManager:
+    """内置免费 Apple ID 签名与 IPA 侧载管理器（基于 plumesign / claration-Impactor）。"""
+
+    def __init__(self) -> None:
+        self._pending: dict[str, _PendingAppleLogin] = {}
+
+    @staticmethod
+    def _plume_env() -> dict[str, str]:
+        env = dict(os.environ)
+        env["RUST_LOG"] = "info"
+        return env
+
+    @staticmethod
+    async def _read_until_prompt(proc: Any, prompts: tuple[str, ...], timeout: float = 30.0) -> tuple[str, str, Optional[int]]:
+        """按字节流非阻塞读取 plumesign 输出，匹配提示语（支持无换行 prompt）或等待进程结束。"""
+        buf = ""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if proc.returncode is not None:
+                rem = await proc.stdout.read()
+                if rem:
+                    buf += rem.decode("utf-8", "replace")
+                return "exited", buf, proc.returncode
+            try:
+                chunk = await asyncio.wait_for(proc.stdout.read(512), timeout=0.4)
+            except asyncio.TimeoutError:
+                if proc.returncode is not None:
+                    return "exited", buf, proc.returncode
+                continue
+            if not chunk:
+                rc = await proc.wait()
+                return "exited", buf, rc
+            buf += chunk.decode("utf-8", "replace")
+            low = buf.lower()
+            for p in prompts:
+                if p in low:
+                    return p, buf, None
+        return "timeout", buf, proc.returncode
+
+    def _cleanup_expired(self) -> None:
+        now = time.time()
+        for k, entry in list(self._pending.items()):
+            if now - entry.created_at > 300 or entry.proc.returncode is not None:
+                if entry.proc.returncode is None:
+                    with contextlib.suppress(Exception):
+                        entry.proc.kill()
+                self._pending.pop(k, None)
+
+    async def list_accounts(self) -> dict[str, Any]:
+        plume = _find_tool_binary(("plumesign.exe", "plumesign"))
+        if not plume:
+            return {"available": False, "accounts": [], "selected": None}
+        kwargs: dict[str, Any] = {"env": self._plume_env()}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = await asyncio.create_subprocess_exec(
+            plume, "account", "list",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **kwargs,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        txt = out.decode("utf-8", "replace")
+        accounts: list[dict[str, Any]] = []
+        selected: Optional[str] = None
+        for line in txt.splitlines():
+            m = re.search(r"\[(.*?)\]\s+(.*?)\s+(\S+@\S+)(\s+\(selected\))?", line)
+            if m:
+                email = m.group(3).strip()
+                is_sel = bool(m.group(4))
+                accounts.append({"name": f"{m.group(1)} {m.group(2)}".strip(), "email": email, "selected": is_sel})
+                if is_sel:
+                    selected = email
+        return {"available": True, "accounts": accounts, "selected": selected, "raw": txt.strip()}
+
+    async def start_login(self, email: str, password: str) -> dict[str, Any]:
+        self._cleanup_expired()
+        plume = _find_tool_binary(("plumesign.exe", "plumesign"))
+        if not plume:
+            raise IosBridgeError("未找到签名工具 plumesign.exe，请先点击下载")
+        clean_email = email.strip()
+        if not clean_email or not password:
+            raise IosBridgeError("请输入 Apple ID 邮箱和密码")
+
+        kwargs: dict[str, Any] = {"env": self._plume_env()}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = await asyncio.create_subprocess_exec(
+            plume, "account", "login", "-u", clean_email,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            **kwargs,
+        )
+
+        # 不把密码放在命令行参数中，等待密码输入提示后再通过 stdin 传入
+        state, buf, rc = await self._read_until_prompt(
+            proc,
+            ("enter password:", "enter the code", "enter 2fa code"),
+            timeout=15.0,
+        )
+        if state == "enter password:":
+            proc.stdin.write((password + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+            state, buf2, rc = await self._read_until_prompt(
+                proc,
+                ("enter the code", "enter 2fa code"),
+                timeout=30.0,
+            )
+            buf += buf2
+
+        if state in ("enter the code", "enter 2fa code"):
+            login_id = uuid.uuid4().hex[:12]
+            self._pending[login_id] = _PendingAppleLogin(proc, clean_email)
+            can_sms = "type 'sms'" in buf.lower()
+            return {
+                "ok": True,
+                "status": "need_2fa",
+                "login_id": login_id,
+                "can_sms": can_sms,
+                "message": "请在已登录苹果设备上查看 6 位双重验证码，填入下方提交" + ("（也可点「改用短信验证」）" if can_sms else ""),
+            }
+
+        if state == "exited" and rc == 0:
+            bus.info(f"Apple ID 登录成功: {clean_email}")
+            return {"ok": True, "status": "logged_in", "email": clean_email, "message": f"Apple ID 登录成功: {clean_email}"}
+
+        with contextlib.suppress(Exception):
+            proc.kill()
+        return {"ok": False, "status": "error", "message": f"Apple ID 登录失败: {buf.strip()[-260:]}"}
+
+    async def submit_2fa(self, login_id: str, code: str) -> dict[str, Any]:
+        entry = self._pending.get(login_id)
+        if entry is None or entry.proc.returncode is not None:
+            self._pending.pop(login_id, None)
+            raise IosBridgeError("验证码会话已过期或已结束，请重新点击登录")
+
+        val = code.strip()
+        if not val:
+            raise IosBridgeError("请输入 6 位验证码")
+        entry.proc.stdin.write((val + "\n").encode("utf-8"))
+        await entry.proc.stdin.drain()
+
+        if val.lower() == "sms":
+            state, buf, rc = await self._read_until_prompt(
+                entry.proc,
+                ("enter the code sent via sms", "enter 2fa code", "enter the code"),
+                timeout=20.0,
+            )
+            if state != "exited" and state != "timeout":
+                return {"ok": True, "status": "need_2fa", "login_id": login_id, "message": "已发送短信验证码，请输入收到的 6 位短信验证码"}
+            self._pending.pop(login_id, None)
+            return {"ok": False, "status": "error", "message": f"短信请求异常: {buf.strip()[-240:]}"}
+
+        state, buf, rc = await self._read_until_prompt(entry.proc, (), timeout=30.0)
+        self._pending.pop(login_id, None)
+        if state == "exited" and rc == 0:
+            bus.info(f"Apple ID 双重验证登录成功: {entry.email}")
+            return {"ok": True, "status": "logged_in", "email": entry.email, "message": f"Apple ID 登录成功: {entry.email}"}
+        with contextlib.suppress(Exception):
+            entry.proc.kill()
+        return {"ok": False, "status": "error", "message": f"验证码校验或登录失败: {buf.strip()[-260:]}"}
+
+    async def logout(self) -> dict[str, Any]:
+        plume = _find_tool_binary(("plumesign.exe", "plumesign"))
+        if not plume:
+            return {"ok": True, "message": "未安装签名工具"}
+        kwargs: dict[str, Any] = {"env": self._plume_env()}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = await asyncio.create_subprocess_exec(
+            plume, "account", "logout",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **kwargs,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        return {"ok": (proc.returncode == 0), "message": out.decode("utf-8", "replace").strip() or "已退出当前 Apple ID"}
+
+    async def sign_and_install_wda(self, udid: str, ipa_path: str = "", custom_bundle_id: str = "") -> dict[str, Any]:
+        plume = _find_tool_binary(("plumesign.exe", "plumesign"))
+        if not plume:
+            raise IosBridgeError("未找到 plumesign.exe，请先点击下载")
+        ipa = ipa_path.strip() or _find_ios_asset("WebDriverAgentRunner.ipa") or ""
+        if not ipa or not Path(ipa).is_file():
+            dl = await download_wda_ipa()
+            ipa = str(dl["path"])
+
+        accts = await self.list_accounts()
+        if not accts.get("selected"):
+            raise IosBridgeError("请先在下方登录 Apple ID（免费个人账号即可），再执行签名安装")
+
+        cmd = [
+            plume, "sign",
+            "-p", ipa,
+            "--apple-id",
+            "--register-and-install",
+            "--udid", udid,
+        ]
+        if custom_bundle_id.strip():
+            cmd += ["--custom-identifier", custom_bundle_id.strip()]
+
+        kwargs: dict[str, Any] = {"env": self._plume_env()}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            **kwargs,
+        )
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=180.0)
+        except asyncio.TimeoutError as e:
+            with contextlib.suppress(Exception):
+                proc.kill()
+            raise IosBridgeError("签名与安装超时（超过 180 秒），请检查网络与 USB 连接") from e
+
+        txt = out.decode("utf-8", "replace")
+        if proc.returncode == 0:
+            bus.info(f"WDA 免费签名安装成功 -> iPhone ({udid})")
+            return {
+                "ok": True,
+                "udid": udid,
+                "ipa": ipa,
+                "message": "WDA 已签名并安装到手机！请打开手机「设置 -> 通用 -> VPN与设备管理」信任证书，确认「开发者模式」已开启，即可点「USB 转发并接入」。",
+            }
+        low = txt.lower()
+        if "maximum number of installed" in low or "max" in low and "apps" in low:
+            hint = "免费 Apple ID 同一设备最多同时侧载 3 个应用，请先删除手机上其他自签应用后重试"
+        elif "no account selected" in low or "login" in low:
+            hint = "Apple ID 会话失效，请重新登录 Apple ID"
+        else:
+            hint = f"签名安装失败: {txt.strip()[-320:]}"
+        raise IosBridgeError(hint)
+
+    async def close_all(self) -> None:
+        for entry in list(self._pending.values()):
+            with contextlib.suppress(Exception):
+                entry.proc.kill()
+        self._pending.clear()
+
+
+ios_signer = IosSignerManager()

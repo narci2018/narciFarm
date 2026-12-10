@@ -1372,36 +1372,64 @@
 
       <div class="lan-pane hidden" data-lanpane="ios">
         <div class="ios-guide-box">
-          <b>Windows / 跨平台接入三步走：</b>
-          1) 确保本机已装 Apple 驱动（微软商店装 <b>Apple Devices</b> 或 iTunes）且下方 <code class="mono">go-ios</code> 显示可用（已内置或点击右侧一键下载）；
-          2) iPhone <b>设置 -&gt; 隐私与安全性 -&gt; 开发者模式</b>开启并安装签名好的 <b>WebDriverAgent (WDA)</b>（或使用 Mac 上的 DeviceKit-iOS）；
-          3) 插上 USB 线信任此电脑，选下方设备点 <b>「USB 转发并接入」</b>（已手动运行 WDA 可不勾选自动拉起）。
+          <b>iPhone 闭环接入流程（无需 Sideloadly / 爱思助手 / Mac）：</b>
+          1) 插上 USB 线后点<b>「触发信任配对」</b>并在手机点<b>「信任」</b>；
+          2) 在下方<b>「内置免费签名安装 WDA」</b>登录免费 Apple ID 并点<b>「一键签名安装 WDA」</b>（装完去手机 <b>设置 -> 通用 -> VPN与设备管理</b> 信任证书，并打开 <b>隐私与安全性 -> 开发者模式</b>）；
+          3) 勾选自动拉起 WDA（iOS 17/18 会自动启动隧道并挂载开发者镜像），点<b>「USB 转发并接入」</b>即可投屏群控。
         </div>
 
         <div class="lan-section" style="margin-top:8px">
-          <div class="lan-row" style="justify-content:space-between">
-            <div class="field-label" style="margin:0">本机 iOS USB 工具链状态</div>
-            <button id="ios-install-goios" type="button" class="btn small">一键下载 go-ios</button>
+          <div class="lan-row" style="justify-content:space-between;flex-wrap:wrap">
+            <div class="field-label" style="margin:0">内置 iOS 工具链与镜像状态</div>
+            <div style="display:flex;gap:6px">
+              <button id="ios-install-goios" type="button" class="btn small">下载 go-ios</button>
+              <button id="ios-download-wda" type="button" class="btn small">准备 WDA.ipa</button>
+            </div>
           </div>
           <div id="ios-toolchain-chips" class="lan-chips"></div>
         </div>
 
         <div class="lan-section lan-divider" style="margin-top:10px">
-          <div class="field-label">USB 物理连接接入（自动分配 WDA/MJPEG 本地转发端口）</div>
+          <div class="field-label">USB 物理连接接入（自动分配 WDA/MJPEG 本地转发与 iOS17/18 隧道）</div>
           <div class="lan-row">
             <select id="ios-usb-select" style="flex:1"></select>
             <button id="ios-usb-refresh" type="button" class="btn icon-only" title="刷新已插 USB 的 iOS 设备">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
             </button>
           </div>
-          <div class="lan-row" style="margin-top:4px;justify-content:space-between;flex-wrap:wrap">
+          <div class="lan-row" style="margin-top:4px;justify-content:space-between;flex-wrap:wrap;gap:6px">
             <label class="chk">
-              <input type="checkbox" id="ios-usb-start-wda">
-              <span>自动拉起手机端 WDA（需提前签名安装 WDA Runner）</span>
+              <input type="checkbox" id="ios-usb-start-wda" checked>
+              <span>自动挂载 iOS17+ 镜像/隧道并拉起 WDA</span>
             </label>
-            <div style="display:flex;gap:6px">
-              <button id="ios-usb-pair" type="button" class="btn">触发信任配对</button>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button id="ios-usb-pair" type="button" class="btn small">触发信任配对</button>
+              <button id="ios-usb-prepare" type="button" class="btn small" title="为 iOS 17/18 启动隧道并挂载开发者镜像">准备隧道/镜像</button>
               <button id="ios-usb-attach" type="button" class="btn primary">USB 转发并接入</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="lan-section lan-divider" style="margin-top:10px">
+          <div class="lan-row" style="justify-content:space-between">
+            <div class="field-label" style="margin:0">内置免费签名安装 WDA（免 Sideloadly / 爱思助手）</div>
+            <button id="ios-apple-logout" type="button" class="btn small hidden">退出 Apple ID</button>
+          </div>
+          <div class="ios-signer-card">
+            <div id="ios-apple-status" class="hint">正在检查签名账号状态...</div>
+            <div class="ios-auth-grid">
+              <input id="ios-apple-email" type="email" autocomplete="username" placeholder="Apple ID 邮箱（普通免费账号即可）">
+              <input id="ios-apple-pass" type="password" autocomplete="current-password" placeholder="Apple ID 密码（仅内存传给本地签名器）">
+              <button id="ios-apple-login" type="button" class="btn">登录 Apple ID</button>
+            </div>
+            <div id="ios-2fa-row" class="lan-row hidden">
+              <input id="ios-2fa-code" class="mono" maxlength="10" placeholder="输入苹果设备或短信收到的 6 位双重验证码">
+              <button id="ios-2fa-submit" type="button" class="btn primary">提交验证码</button>
+              <button id="ios-2fa-sms" type="button" class="btn small">改用短信验证</button>
+            </div>
+            <div class="lan-row" style="justify-content:space-between;flex-wrap:wrap;gap:6px">
+              <span class="hint">7 天到期后重连 USB 再点一次即可续签（或使用 1 年期证书）</span>
+              <button id="ios-sign-install-wda" type="button" class="btn primary">一键签名并安装 WDA</button>
             </div>
           </div>
         </div>

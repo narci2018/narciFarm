@@ -21,7 +21,16 @@ from .config import (CAPTURES_DIR, DATA_DIR, DEVICE_REFRESH_INTERVAL, HOST,
                      MAX_FPS, MAX_SIZE, PORT, PUBLISH_TEMPLATES_DIR,
                      SNAPSHOT_INTERVAL, STATIC_DIR, UPLOADS_DIR, VIDEO_BITRATE)
 from .events import bus
-from .ios_bridge import detect_toolchains, discover_usb_devices, install_go_ios, ios_hub, pair_usb_device
+from .ios_bridge import (
+    detect_toolchains,
+    discover_usb_devices,
+    download_wda_ipa,
+    install_go_ios,
+    install_plumesign,
+    ios_hub,
+    ios_signer,
+    pair_usb_device,
+)
 from .mobile_agent import mobile_hub
 from .scrcpy_client import ScrcpyClient, ScrcpyClientError, ensure_jar_pushed, hub
 from .scrcpy_protocol import encode_set_clipboard, encode_set_display_power
@@ -234,6 +243,7 @@ async def lifespan(app: FastAPI):
         t.cancel()
     await hub.stop_all()
     await ios_hub.close_all()
+    await ios_signer.close_all()
     bus.info("lifespan 关闭完成")
 
 
@@ -438,6 +448,86 @@ async def api_ios_disconnect(body: dict = None):
 async def api_ios_install_go_ios():
     try:
         return await install_go_ios()
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+
+@app.post("/api/ios/wda_download")
+async def api_ios_wda_download():
+    try:
+        return await download_wda_ipa()
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+
+@app.post("/api/ios/install_plumesign")
+async def api_ios_install_plumesign():
+    try:
+        return await install_plumesign()
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+
+@app.post("/api/ios/prepare_device")
+async def api_ios_prepare_device(body: dict = None):
+    body = body or {}
+    udid = str(body.get("udid") or "").strip()
+    if not udid:
+        raise HTTPException(400, "缺少 iOS 设备 UDID")
+    try:
+        return await ios_hub.prepare_ios_device(udid)
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+
+@app.get("/api/ios/apple_accounts")
+async def api_ios_apple_accounts():
+    try:
+        return await ios_signer.list_accounts()
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+
+@app.post("/api/ios/apple_login")
+async def api_ios_apple_login(body: dict = None):
+    body = body or {}
+    email = str(body.get("email") or "").strip()
+    password = str(body.get("password") or "")
+    try:
+        return await ios_signer.start_login(email, password)
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/ios/apple_login_2fa")
+async def api_ios_apple_login_2fa(body: dict = None):
+    body = body or {}
+    login_id = str(body.get("login_id") or "").strip()
+    code = str(body.get("code") or "").strip()
+    try:
+        return await ios_signer.submit_2fa(login_id, code)
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/ios/apple_logout")
+async def api_ios_apple_logout():
+    try:
+        return await ios_signer.logout()
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+
+@app.post("/api/ios/sign_install_wda")
+async def api_ios_sign_install_wda(body: dict = None):
+    body = body or {}
+    udid = str(body.get("udid") or "").strip()
+    if not udid:
+        raise HTTPException(400, "请先选择已插 USB 的 iPhone")
+    ipa_path = str(body.get("ipa_path") or "").strip()
+    custom_bid = str(body.get("custom_bundle_id") or "").strip()
+    try:
+        return await ios_signer.sign_and_install_wda(udid, ipa_path=ipa_path, custom_bundle_id=custom_bid)
     except Exception as e:
         raise HTTPException(502, str(e))
 
