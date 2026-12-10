@@ -133,6 +133,7 @@ def test_mobile_agent_rpc_and_mirror(api, monkeypatch):
                 loop = asyncio.get_running_loop()
                 loop.call_soon(sess.on_binary, b"\x03\x00\x00\x00\x01\x67\x42\x00\x1f")
                 loop.call_soon(sess.on_binary, b"\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x65\x88")
+                loop.call_soon(sess.on_binary, b"\x02\x00\x00\x5d\xc0\x01\x01\x00\x02\x00")
             elif action == "screenshot":
                 sess.resolve({
                     "type": "resp",
@@ -232,13 +233,15 @@ def test_mobile_agent_rpc_and_mirror(api, monkeypatch):
         actions_seen = [c["action"] for c in recorded_cmds]
         assert {"tap", "swipe", "text", "key", "screenshot", "hierarchy", "apps", "launch"}.issubset(set(actions_seen))
 
-        # 4. /ws/mirror/apk:... 二进制 H.264 帧扇出
+        # 4. /ws/mirror/apk:... 二进制 H.264 视频帧 + PCM 音频帧扇出
         auth_token = headers["Authorization"].split()[1]
         with tc.websocket_connect(f"/ws/mirror/{serial}?token={auth_token}&quality=medium") as mws:
             pkt1 = _recv_binary(mws)
             pkt2 = _recv_binary(mws)
+            pkt3 = _recv_binary(mws)
             assert pkt1[0] == 0x03
             assert pkt2[0] == 0x01
+            assert pkt3[0] == 0x02
 
             # 后加入的观战端也能收到缓存的 codec config (0x03)
             with tc.websocket_connect(f"/ws/mirror/{serial}?token={auth_token}&quality=medium") as mws2:

@@ -212,7 +212,52 @@
                     android:textSize="12sp" />
             </LinearLayout>
 
-            <!-- Step 4: Accessibility + Restricted Settings -->
+            <!-- Step 4: Audio Playback Sync -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_card"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="12dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical"
+                    android:paddingEnd="8dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="4. 手机声音同步到电脑（Android 10+ 弹窗直授）"
+                        android:textColor="@color/ink_primary"
+                        android:textSize="13.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tv_step_audio_status"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="3dp"
+                        android:text="未授权（可选）"
+                        android:textColor="@color/ink_muted"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/btn_step_audio"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:backgroundTint="@color/surface_3"
+                    android:text="弹窗允许"
+                    android:textColor="@color/ink_primary"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <!-- Step 5: Accessibility + Restricted Settings -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -231,7 +276,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="4. 无障碍远程控制（核心必选）"
+                        android:text="5. 无障碍远程控制（核心必选）"
                         android:textColor="@color/ink_primary"
                         android:textSize="13.5sp"
                         android:textStyle="bold" />
@@ -284,7 +329,7 @@
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- Step 5: OEM AutoStart -->
+            <!-- Step 6: OEM AutoStart -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -304,7 +349,7 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="5. 厂商自启动保活（防后台断连，推荐）"
+                        android:text="6. 厂商自启动保活（防后台断连，推荐）"
                         android:textColor="@color/ink_primary"
                         android:textSize="13.5sp"
                         android:textStyle="bold" />
@@ -325,6 +370,51 @@
                     android:layout_height="36dp"
                     android:backgroundTint="@color/surface_3"
                     android:text="直达自启动页"
+                    android:textColor="@color/ink_primary"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <!-- Step 7: Xiaomi/HyperOS Anti-fraud Casting Blur -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_card"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="12dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical"
+                    android:paddingEnd="8dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="7. 解除相册/微信投屏模糊（小米/HyperOS）"
+                        android:textColor="@color/ink_primary"
+                        android:textSize="13.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tv_step_antifraud_status"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="3dp"
+                        android:text="在系统设置搜「电诈防护 / Anti-fraud protection」-> 关闭「投屏 / Casting (Hide private items)」"
+                        android:textColor="@color/ink_muted"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/btn_step_antifraud"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:backgroundTint="@color/surface_3"
+                    android:text="去关闭模糊"
                     android:textColor="@color/ink_primary"
                     android:textSize="12sp" />
             </LinearLayout>

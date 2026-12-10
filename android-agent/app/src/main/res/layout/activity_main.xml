@@ -276,10 +276,24 @@
                 android:id="@+id/btn_perm_autostart"
                 android:layout_width="wrap_content"
                 android:layout_height="34dp"
+                android:layout_marginEnd="6dp"
                 android:backgroundTint="@color/surface_3"
-                android:text="直达设置"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp"
+                android:text="自启动"
                 android:textColor="@color/ink_primary"
-                android:textSize="12sp" />
+                android:textSize="11.5sp" />
+
+            <Button
+                android:id="@+id/btn_perm_antifraud"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:backgroundTint="@color/surface_3"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp"
+                android:text="防模糊"
+                android:textColor="@color/ink_primary"
+                android:textSize="11.5sp" />
         </LinearLayout>
     </LinearLayout>
 

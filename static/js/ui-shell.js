@@ -337,12 +337,36 @@
 
   function bindPopoutButton() {
     const btn = document.getElementById('mm-popout');
-    if (!btn) return;
-    btn.onclick = () => {
-      const title = (document.getElementById('mm-title') || {}).textContent || '';
-      const serial = title.replace(/^投屏\s*/, '').trim();
-      if (serial) openDetachedMirror(serial);
-    };
+    if (btn) {
+      btn.onclick = () => {
+        const title = (document.getElementById('mm-title') || {}).textContent || '';
+        const serial = title.replace(/^投屏\s*/, '').trim();
+        if (serial) openDetachedMirror(serial);
+      };
+    }
+
+    const audioBtn = document.getElementById('mm-audio-toggle');
+    if (audioBtn) {
+      const syncAudioBtn = (on) => {
+        const span = audioBtn.querySelector('span');
+        if (span) span.textContent = on ? '声音开' : '已静音';
+        audioBtn.classList.toggle('primary', !on);
+      };
+      const initMuted = (typeof localStorage !== 'undefined' && localStorage.getItem('narciFarm.audioMuted') === '1');
+      syncAudioBtn(!initMuted);
+      audioBtn.onclick = () => {
+        const m = typeof Mirror !== 'undefined' ? Mirror._latest : null;
+        let on;
+        if (m && typeof m.toggleAudio === 'function') {
+          on = m.toggleAudio();
+        } else {
+          const prevMuted = (typeof localStorage !== 'undefined' && localStorage.getItem('narciFarm.audioMuted') === '1');
+          on = prevMuted;
+          try { localStorage.setItem('narciFarm.audioMuted', on ? '0' : '1'); } catch (_e) {}
+        }
+        syncAudioBtn(on);
+      };
+    }
   }
 
   // 5) Command Palette (Ctrl+K)

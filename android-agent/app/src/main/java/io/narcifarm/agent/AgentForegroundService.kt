@@ -61,6 +61,7 @@ class AgentForegroundService : Service() {
     private var wsClient: AgentWsClient? = null
     private var mediaProjection: MediaProjection? = null
     private var streamer: ScreenStreamer? = null
+    private var audioStreamer: AudioStreamer? = null
     private val hbExecutor = Executors.newSingleThreadScheduledExecutor()
 
     override fun onCreate() {
@@ -89,6 +90,8 @@ class AgentForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                audioStreamer?.stop()
+                audioStreamer = null
                 streamer?.releaseAll()
                 streamer = null
                 mediaProjection?.stop()
@@ -106,6 +109,8 @@ class AgentForegroundService : Service() {
                 val data = getParcelableIntentExtra(intent, EXTRA_PROJ_DATA)
                 if (code == Activity.RESULT_OK && data != null) {
                     try {
+                        audioStreamer?.stop()
+                        audioStreamer = null
                         streamer?.releaseAll()
                         streamer = null
                         mediaProjection?.stop()
@@ -115,6 +120,8 @@ class AgentForegroundService : Service() {
                         mediaProjection?.registerCallback(object : MediaProjection.Callback() {
                             override fun onStop() {
                                 projectionGranted = false
+                                audioStreamer?.stop()
+                                audioStreamer = null
                                 streamer?.releaseAll()
                                 streamer = null
                                 mediaProjection = null
@@ -124,6 +131,13 @@ class AgentForegroundService : Service() {
                         }, null)
                         if (mediaProjection != null) {
                             streamer = ScreenStreamer(
+                                projection = mediaProjection!!,
+                                onPacket = { pkt -> wsClient?.sendBinary(pkt) },
+                                onLog = { msg -> pushLog(msg) },
+                                getQueueBytes = { wsClient?.queueSize() ?: 0L }
+                            )
+                            audioStreamer = AudioStreamer(
+                                context = this,
                                 projection = mediaProjection!!,
                                 onPacket = { pkt -> wsClient?.sendBinary(pkt) },
                                 onLog = { msg -> pushLog(msg) },
@@ -266,10 +280,12 @@ class AgentForegroundService : Service() {
                         params.optInt("bitrate", 3_500_000),
                         params.optInt("fps", 30)
                     )
+                    audioStreamer?.start()
                     data.put("width", w)
                     data.put("height", h)
                 }
                 "stop_stream" -> {
+                    audioStreamer?.stop()
                     streamer?.stop()
                 }
                 else -> throw IllegalArgumentException("不支持的操作: $action")
@@ -307,6 +323,7 @@ class AgentForegroundService : Service() {
             put("battery", lvl)
             put("accessibility", NarciAccessibilityService.isRunning())
             put("projection", projectionGranted)
+            put("audio", PermissionHelper.isAudioGranted(this@AgentForegroundService))
         }
     }
 
@@ -372,6 +389,8 @@ class AgentForegroundService : Service() {
 
     override fun onDestroy() {
         hbExecutor.shutdownNow()
+        audioStreamer?.stop()
+        audioStreamer = null
         streamer?.releaseAll()
         streamer = null
         mediaProjection?.stop()

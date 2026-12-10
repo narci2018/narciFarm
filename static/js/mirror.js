@@ -155,6 +155,75 @@ class Mirror {
     this._crop = null;
     this._inputAbort = null;
     this._needKeyFrame = false;
+    this._audioCtx = null;
+    this._audioNextTime = 0;
+    this.audioMuted = (typeof localStorage !== 'undefined' && localStorage.getItem('narciFarm.audioMuted') === '1');
+    this._imeEl = null;
+    this._imeComposing = false;
+    this._keyBuf = '';
+    this._keyTimer = null;
+    Mirror._latest = this;
+  }
+
+  ensureAudioContext() {
+    if (this.closed || this.audioMuted) return null;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!this._audioCtx || this._audioCtx.state === 'closed') {
+      try {
+        this._audioCtx = new AudioCtx({ latencyHint: 'interactive' });
+        this._audioNextTime = 0;
+      } catch (e) {
+        return null;
+      }
+    }
+    if (this._audioCtx.state === 'suspended') {
+      try { this._audioCtx.resume(); } catch (e) {}
+    }
+    return this._audioCtx;
+  }
+
+  toggleAudio() {
+    this.audioMuted = !this.audioMuted;
+    try { localStorage.setItem('narciFarm.audioMuted', this.audioMuted ? '1' : '0'); } catch (e) {}
+    if (!this.audioMuted) {
+      this._audioNextTime = 0;
+      this.ensureAudioContext();
+    }
+    return !this.audioMuted;
+  }
+
+  _onAudio(buf) {
+    if (this.closed || this.audioMuted || buf.byteLength <= 6) return;
+    const ctx = this.ensureAudioContext();
+    if (!ctx || ctx.state !== 'running') return;
+    const dv = new DataView(buf);
+    const sampleRate = dv.getUint32(1);
+    const channels = Math.max(1, Math.min(2, dv.getUint8(5)));
+    const payloadBytes = buf.byteLength - 6;
+    const totalSamples = Math.floor(payloadBytes / 2);
+    const frameCount = Math.floor(totalSamples / channels);
+    if (frameCount <= 0 || sampleRate < 8000 || sampleRate > 96000) return;
+
+    try {
+      const pcm = new Int16Array(buf.slice(6));
+      const audioBuf = ctx.createBuffer(channels, frameCount, sampleRate);
+      for (let ch = 0; ch < channels; ch++) {
+        const dst = audioBuf.getChannelData(ch);
+        for (let i = 0; i < frameCount; i++) {
+          dst[i] = pcm[i * channels + ch] / 32768.0;
+        }
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(ctx.destination);
+      const now = ctx.currentTime;
+      if (this._audioNextTime < now + 0.015 || this._audioNextTime > now + 0.25) {
+        this._audioNextTime = now + 0.04;
+      }
+      src.start(this._audioNextTime);
+      this._audioNextTime += audioBuf.duration;
+    } catch (e) {}
   }
 
   targets() {
@@ -250,6 +319,10 @@ class Mirror {
       this._configure(u8.subarray(1));
       return;
     }
+    if (t === 2) {                       // PCM16 audio frame: [0x02][sr u32][ch u8][PCM16 LE]
+      this._onAudio(buf);
+      return;
+    }
     if (t !== 1) return;
     const dv = new DataView(buf);
     const key = dv.getUint8(1);
@@ -340,6 +413,8 @@ class Mirror {
 
     const startGesture = (nx, ny) => {
       this._gesture = { x0: nx, y0: ny, t0: performance.now(), moved: false };
+      this.ensureAudioContext();
+      this._focusIme();
     };
     const moveGesture = (e) => {
       if (this.closed) return;
@@ -402,6 +477,104 @@ class Mirror {
         duration_ms: 120,
       });
     }, optWheel);
+
+    this._bindKeyboard(optSig);
+  }
+
+  _focusIme() {
+    if (this._imeEl && !this.closed) {
+      try { this._imeEl.focus({ preventScroll: true }); } catch (e) {}
+    }
+  }
+
+  _flushKeyBuf() {
+    if (this._keyTimer) { clearTimeout(this._keyTimer); this._keyTimer = null; }
+    if (!this._keyBuf) return;
+    const text = this._keyBuf;
+    this._keyBuf = '';
+    this.sendText(text);
+  }
+
+  _bindKeyboard(optSig) {
+    if (!this.stage || typeof document === 'undefined') return;
+    if (this._imeEl && this._imeEl.parentNode) {
+      this._imeEl.parentNode.removeChild(this._imeEl);
+    }
+    const ime = document.createElement('input');
+    ime.type = 'text';
+    ime.autocomplete = 'off';
+    ime.setAttribute('aria-label', '投屏键盘代理输入框');
+    ime.style.cssText = 'position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none;border:0;padding:0;';
+    this.stage.appendChild(ime);
+    this._imeEl = ime;
+
+    const queueText = (txt) => {
+      if (!txt || this.closed) return;
+      this._keyBuf += txt;
+      if (this._keyTimer) clearTimeout(this._keyTimer);
+      this._keyTimer = setTimeout(() => this._flushKeyBuf(), 65);
+    };
+
+    ime.addEventListener('compositionstart', () => {
+      this._imeComposing = true;
+    }, optSig);
+
+    ime.addEventListener('compositionend', (e) => {
+      this._imeComposing = false;
+      const val = (e.data || ime.value || '');
+      ime.value = '';
+      if (val) queueText(val);
+    }, optSig);
+
+    ime.addEventListener('input', () => {
+      if (this._imeComposing) return;
+      const val = ime.value;
+      ime.value = '';
+      if (val) queueText(val);
+    }, optSig);
+
+    ime.addEventListener('paste', (e) => {
+      if (this.closed) return;
+      e.preventDefault();
+      const clip = e.clipboardData ? e.clipboardData.getData('text') : '';
+      ime.value = '';
+      if (clip) {
+        this._flushKeyBuf();
+        this.sendText(clip);
+      }
+    }, optSig);
+
+    ime.addEventListener('keydown', (e) => {
+      if (this.closed || e.isComposing || this._imeComposing) return;
+      this.ensureAudioContext();
+      if (e.key === 'Escape') {
+        ime.blur();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        ime.blur();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+        return;
+      }
+      const keyMap = {
+        Backspace: 'delete',
+        Enter: 'enter',
+        Tab: 'tab',
+        Home: 'home',
+        ArrowUp: 19,
+        ArrowDown: 20,
+        ArrowLeft: 21,
+        ArrowRight: 22,
+      };
+      const mapped = keyMap[e.key];
+      if (mapped) {
+        e.preventDefault();
+        this._flushKeyBuf();
+        this.key(mapped);
+      }
+    }, optSig);
   }
   _endGesture(e) {
     const g = this._gesture; this._gesture = null;
@@ -541,7 +714,13 @@ class Mirror {
   close() {
     this.closed = true;
     this._gesture = null;
+    if (this._keyTimer) { clearTimeout(this._keyTimer); this._keyTimer = null; }
     if (this._inputAbort) { this._inputAbort.abort(); this._inputAbort = null; }
+    if (this._imeEl && this._imeEl.parentNode) {
+      this._imeEl.parentNode.removeChild(this._imeEl);
+      this._imeEl = null;
+    }
+    if (this._audioCtx) { try { this._audioCtx.close(); } catch (e) {} this._audioCtx = null; }
     if (this.ws) { try { this.ws.close(); } catch (e) {} }
     if (this.decoder && this.decoder.state !== 'closed') { try { this.decoder.close(); } catch (e) {} }
     if (this.fallback) this.fallback.close();

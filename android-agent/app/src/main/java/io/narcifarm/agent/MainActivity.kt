@@ -92,12 +92,21 @@ class MainActivity : AppCompatActivity() {
         etToken.setText(AgentConfig.getToken(this))
         handleDeepLink(intent)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
-            }
+        val initPerms = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            initPerms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            initPerms.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (initPerms.isNotEmpty()) {
+            requestPermissions(initPerms.toTypedArray(), 101)
         }
 
         findViewById<Button>(R.id.btn_scan_qr).setOnClickListener {
@@ -128,6 +137,11 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btn_perm_autostart).setOnClickListener {
             val msg = PermissionHelper.openOemAutoStart(this)
+            appendLog("[oem] $msg")
+        }
+
+        findViewById<Button>(R.id.btn_perm_antifraud).setOnClickListener {
+            val msg = PermissionHelper.openXiaomiAntiFraudCast(this)
             appendLog("[oem] $msg")
         }
 

@@ -35,6 +35,14 @@ object PermissionHelper {
 
     fun isProjectionGranted(): Boolean = AgentForegroundService.projectionGranted
 
+    fun isAudioGranted(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
     fun isAccessibilityEnabled(): Boolean = NarciAccessibilityService.isRunning()
 
     fun coreGrantedCount(context: Context): Int {
@@ -133,12 +141,35 @@ object PermissionHelper {
         return "未匹配到专属自启动入口，已打开应用详情页（可在省电/权限中设为无限制）"
     }
 
+    fun openXiaomiAntiFraudCast(activity: Activity): String {
+        val candidates = listOf(
+            ComponentName("com.miui.securitycenter", "com.miui.antispam.ui.activity.AntiSpamMainActivity"),
+            ComponentName("com.miui.securitycenter", "com.miui.securityscan.MainActivity"),
+            ComponentName("com.miui.securitycenter", "com.miui.privacy.ui.PrivacyMainActivity")
+        )
+        for (comp in candidates) {
+            try {
+                val intent = Intent().apply { component = comp }
+                if (intent.resolveActivity(activity.packageManager) != null) {
+                    activity.startActivity(intent)
+                    return "请在手机管家/系统设置进入 电诈防护(Anti-fraud protection) -> 投屏(Casting / Hide private items) 关闭开关"
+                }
+            } catch (_: Throwable) {}
+        }
+        try {
+            activity.startActivity(Intent(Settings.ACTION_PRIVACY_SETTINGS))
+        } catch (_: Throwable) {
+            runCatching { activity.startActivity(Intent(Settings.ACTION_SETTINGS)) }
+        }
+        return "已打开隐私/系统设置：搜索「电诈防护」或「Anti-fraud protection」，关闭「投屏(Casting / Hide private items)」"
+    }
+
     fun oemBrandHint(): String {
         val brand = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase()
         val label = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
         return when {
             brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco") ->
-                "当前机型 ($label · 小米/HyperOS)：若第 4 步无障碍开关置灰，先点「1. 解除受限设置」，在应用信息右上角允许受限设置，再点「2. 直达无障碍开关」-> 已下载的应用 -> narciFarm 远控代理。"
+                "当前机型 ($label · 小米/HyperOS)：若第 5 步无障碍置灰，先点「1. 解除受限设置」；若相册/微信投屏高清变模糊，请完成第 7 步在设置搜索「电诈防护 / Anti-fraud protection」关闭「投屏 / Casting (Hide private items)」。"
             brand.contains("oppo") || brand.contains("oneplus") || brand.contains("realme") ->
                 "当前机型 ($label · ColorOS)：若无障碍提示受限，先点「1. 解除受限设置」-> 右上角菜单允许受限设置，并在「自启动」中勾选允许。"
             brand.contains("vivo") || brand.contains("iqoo") ->

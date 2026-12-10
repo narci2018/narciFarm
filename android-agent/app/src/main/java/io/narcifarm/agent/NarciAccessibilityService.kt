@@ -149,15 +149,73 @@ class NarciAccessibilityService : AccessibilityService() {
     fun performText(text: String): Boolean {
         val root = rootInActiveWindow ?: return false
         val target = findFocusedEditable(root) ?: findFirstEditable(root) ?: return false
+        val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText
+        val cur = if (showingHint) "" else (target.text?.toString() ?: "")
+        val rawStart = target.textSelectionStart
+        val rawEnd = target.textSelectionEnd
+        val selStart = if (rawStart in 0..cur.length) rawStart else cur.length
+        val selEnd = if (rawEnd in selStart..cur.length) rawEnd else selStart
+        val nextText = cur.substring(0, selStart) + text + cur.substring(selEnd)
         val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, nextText)
         }
         if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            val newPos = (selStart + text.length).coerceIn(0, nextText.length)
+            val selArgs = Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, newPos)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, newPos)
+            }
+            target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
             return true
         }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.setPrimaryClip(ClipData.newPlainText("narci", text))
         return target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+    }
+
+    private fun performBackspace(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val target = findFocusedEditable(root) ?: findFirstEditable(root) ?: return false
+        val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText
+        val cur = if (showingHint) "" else (target.text?.toString() ?: "")
+        if (cur.isEmpty()) return true
+        val rawStart = target.textSelectionStart
+        val rawEnd = target.textSelectionEnd
+        val selStart = if (rawStart in 0..cur.length) rawStart else cur.length
+        val selEnd = if (rawEnd in selStart..cur.length) rawEnd else selStart
+        val cutStart: Int
+        val cutEnd: Int
+        if (selEnd > selStart) {
+            cutStart = selStart
+            cutEnd = selEnd
+        } else if (selStart > 0) {
+            cutStart = selStart - 1
+            cutEnd = selStart
+        } else {
+            return true
+        }
+        val nextText = cur.substring(0, cutStart) + cur.substring(cutEnd)
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, nextText)
+        }
+        if (!target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return false
+        val selArgs = Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cutStart)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cutStart)
+        }
+        target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+        return true
+    }
+
+    private fun performEnter(): Boolean {
+        val root = rootInActiveWindow ?: return performText("\n")
+        val target = findFocusedEditable(root) ?: findFirstEditable(root)
+        if (target != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+                return true
+            }
+        }
+        return performText("\n")
     }
 
     private fun findFocusedEditable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
@@ -180,6 +238,8 @@ class NarciAccessibilityService : AccessibilityService() {
         return when (keycode) {
             3 -> performGlobalAction(GLOBAL_ACTION_HOME)
             4 -> performGlobalAction(GLOBAL_ACTION_BACK)
+            66 -> performEnter()
+            67 -> performBackspace()
             187 -> performGlobalAction(GLOBAL_ACTION_RECENTS)
             26 -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {

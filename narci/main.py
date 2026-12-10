@@ -1407,6 +1407,9 @@ async def ws_mirror(ws: WebSocket, serial: str):
                     elif act in ("tap", "swipe", "text", "key"):
                         _booking_guard(serial, user)
                         await _input_action(serial, act, data)
+                    elif act == "set_clipboard" and data.get("paste") and data.get("text"):
+                        _booking_guard(serial, user)
+                        await _input_action(serial, "text", {"text": str(data["text"])})
         except WebSocketDisconnect:
             pass
         finally:

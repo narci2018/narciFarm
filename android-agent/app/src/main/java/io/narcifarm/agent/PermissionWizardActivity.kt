@@ -24,18 +24,32 @@ class PermissionWizardActivity : AppCompatActivity() {
     private lateinit var tvNotifStatus: TextView
     private lateinit var tvBatStatus: TextView
     private lateinit var tvProjStatus: TextView
+    private lateinit var tvAudioStatus: TextView
     private lateinit var tvA11yStatus: TextView
     private lateinit var tvOemStatus: TextView
+    private lateinit var tvAntiFraudStatus: TextView
     private lateinit var btnNotif: Button
     private lateinit var btnBat: Button
     private lateinit var btnProj: Button
+    private lateinit var btnAudio: Button
     private lateinit var btnWizAuto: Button
 
     private var autoAdvancing = false
+    private var audioPrompted = false
 
     private val notifLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
+        refreshUi()
+        if (autoAdvancing) {
+            window.decorView.postDelayed({ if (autoAdvancing) advanceNextStep() }, 250)
+        }
+    }
+
+    private val audioLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        audioPrompted = true
         refreshUi()
         if (autoAdvancing) {
             window.decorView.postDelayed({ if (autoAdvancing) advanceNextStep() }, 250)
@@ -78,11 +92,14 @@ class PermissionWizardActivity : AppCompatActivity() {
         tvNotifStatus = findViewById(R.id.tv_step_notif_status)
         tvBatStatus = findViewById(R.id.tv_step_bat_status)
         tvProjStatus = findViewById(R.id.tv_step_proj_status)
+        tvAudioStatus = findViewById(R.id.tv_step_audio_status)
         tvA11yStatus = findViewById(R.id.tv_step_a11y_status)
         tvOemStatus = findViewById(R.id.tv_step_oem_status)
+        tvAntiFraudStatus = findViewById(R.id.tv_step_antifraud_status)
         btnNotif = findViewById(R.id.btn_step_notif)
         btnBat = findViewById(R.id.btn_step_bat)
         btnProj = findViewById(R.id.btn_step_proj)
+        btnAudio = findViewById(R.id.btn_step_audio)
         btnWizAuto = findViewById(R.id.btn_wiz_auto)
 
         tvBrandHint.text = PermissionHelper.oemBrandHint()
@@ -104,6 +121,11 @@ class PermissionWizardActivity : AppCompatActivity() {
             launchProjectionPopup()
         }
 
+        btnAudio.setOnClickListener {
+            autoAdvancing = false
+            requestAudioPermission()
+        }
+
         findViewById<Button>(R.id.btn_step_restricted).setOnClickListener {
             autoAdvancing = false
             PermissionHelper.openAppDetails(this)
@@ -119,12 +141,18 @@ class PermissionWizardActivity : AppCompatActivity() {
             tvOemStatus.text = PermissionHelper.openOemAutoStart(this)
         }
 
+        findViewById<Button>(R.id.btn_step_antifraud).setOnClickListener {
+            autoAdvancing = false
+            tvAntiFraudStatus.text = PermissionHelper.openXiaomiAntiFraudCast(this)
+        }
+
         btnWizAuto.setOnClickListener {
             if (PermissionHelper.coreGrantedCount(this) == 4) {
                 finish()
                 return@setOnClickListener
             }
             autoAdvancing = true
+            audioPrompted = false
             advanceNextStep()
         }
 
@@ -161,6 +189,15 @@ class PermissionWizardActivity : AppCompatActivity() {
         }
     }
 
+    private fun requestAudioPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            audioLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        } else {
+            Toast.makeText(this, "当前系统低于 Android 10，不支持内录声音同步", Toast.LENGTH_SHORT).show()
+            refreshUi()
+        }
+    }
+
     private fun launchProjectionPopup() {
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         projLauncher.launch(mpm.createScreenCaptureIntent())
@@ -179,6 +216,14 @@ class PermissionWizardActivity : AppCompatActivity() {
             launchProjectionPopup()
             return
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            !PermissionHelper.isAudioGranted(this) &&
+            !audioPrompted
+        ) {
+            audioPrompted = true
+            audioLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
         if (!PermissionHelper.isAccessibilityEnabled()) {
             autoAdvancing = false
             Toast.makeText(
@@ -191,13 +236,14 @@ class PermissionWizardActivity : AppCompatActivity() {
         }
         autoAdvancing = false
         refreshUi()
-        Toast.makeText(this, "4 项核心权限已全部就绪", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "核心权限已全部就绪", Toast.LENGTH_SHORT).show()
     }
 
     private fun refreshUi() {
         val nOk = PermissionHelper.isNotificationsGranted(this)
         val bOk = PermissionHelper.isBatteryIgnored(this)
         val pOk = PermissionHelper.isProjectionGranted()
+        val auOk = PermissionHelper.isAudioGranted(this)
         val aOk = PermissionHelper.isAccessibilityEnabled()
         val ready = PermissionHelper.coreGrantedCount(this)
 
@@ -217,6 +263,17 @@ class PermissionWizardActivity : AppCompatActivity() {
         tvProjStatus.text = if (pOk) "已授权" else "未授权"
         tvProjStatus.setTextColor(getColor(if (pOk) R.color.status_ok else R.color.status_warn))
         btnProj.text = if (pOk) "重新授权" else "弹窗授权"
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            tvAudioStatus.text = "Android 10+ 可用（当前不支持）"
+            tvAudioStatus.setTextColor(getColor(R.color.ink_muted))
+            btnAudio.isEnabled = false
+        } else {
+            tvAudioStatus.text = if (auOk) "已允许声音同步" else "未授权（可选，同步手机声音到电脑）"
+            tvAudioStatus.setTextColor(getColor(if (auOk) R.color.status_ok else R.color.ink_muted))
+            btnAudio.text = if (auOk) "已就绪" else "弹窗允许"
+            btnAudio.isEnabled = !auOk
+        }
 
         tvA11yStatus.text = if (aOk) "已开启" else "未开启"
         tvA11yStatus.setTextColor(getColor(if (aOk) R.color.status_ok else R.color.status_warn))

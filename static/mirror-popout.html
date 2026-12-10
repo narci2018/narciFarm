@@ -119,6 +119,7 @@
     <option value="medium" selected>均衡</option>
     <option value="low">流畅</option>
   </select>
+  <button id="pop-audio" class="btn" title="切换声音同步">声音开</button>
   <button id="pop-shot" class="btn" title="截屏保存">截图</button>
   <button id="pop-pin" class="btn hidden" title="窗口置顶">置顶</button>
   <button id="pop-close" class="btn close hidden" title="关闭窗口">
@@ -259,6 +260,17 @@
       else inp.value = '';
     }
   };
+  const popAudioBtn = document.getElementById('pop-audio');
+  if (popAudioBtn) {
+    const syncPopAudio = (on) => { popAudioBtn.textContent = on ? '声音开' : '已静音'; };
+    syncPopAudio(localStorage.getItem('narciFarm.audioMuted') !== '1');
+    popAudioBtn.onclick = () => {
+      if (mirror && typeof mirror.toggleAudio === 'function') {
+        syncPopAudio(mirror.toggleAudio());
+      }
+    };
+  }
+
   document.getElementById('pop-shot').onclick = async () => {
     try {
       const r = await API.post(`/api/devices/${encodeURIComponent(serial)}/screenshot`);

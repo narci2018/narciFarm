@@ -206,6 +206,12 @@ class MobileSession:
                     with contextlib.suppress(asyncio.QueueFull):
                         q.put_nowait(frame)
 
+    def _fanout_audio(self, frame: tuple[str, Any]) -> None:
+        for q in list(self._subscribers):
+            if q.qsize() < 10:
+                with contextlib.suppress(asyncio.QueueFull):
+                    q.put_nowait(frame)
+
     def on_binary(self, data: bytes) -> None:
         if not data:
             return
@@ -218,6 +224,8 @@ class MobileSession:
             self._frame_times.append(self.last_seen)
             is_key = len(data) >= 2 and data[1] == 1
             self._fanout(("bytes", data), is_key=is_key)
+        elif ftype == 0x02:
+            self._fanout_audio(("bytes", data))
 
     async def subscribe(self, quality: str = "medium") -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=15)
