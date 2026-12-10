@@ -21,9 +21,9 @@ from .events import bus
 PREFIX = "apk:"
 
 QUALITY_PRESETS = {
-    "high": {"max_size": 1280, "bitrate": 6_000_000, "fps": 30},
-    "medium": {"max_size": 960, "bitrate": 3_000_000, "fps": 30},
-    "low": {"max_size": 640, "bitrate": 1_500_000, "fps": 24},
+    "high": {"max_size": 1920, "bitrate": 12_000_000, "fps": 30},
+    "medium": {"max_size": 1440, "bitrate": 8_000_000, "fps": 30},
+    "low": {"max_size": 960, "bitrate": 3_000_000, "fps": 24},
 }
 
 
@@ -78,6 +78,8 @@ class MobileSession:
         self.codec_config: Optional[bytes] = None
         self._frame_times: deque[float] = deque(maxlen=120)
         self._stream_active = False
+        self.stream_width: int = 0
+        self.stream_height: int = 0
         self.closed = False
 
     def update_meta(self, data: dict) -> None:
@@ -187,8 +189,11 @@ class MobileSession:
             preset = QUALITY_PRESETS.get(quality, QUALITY_PRESETS["medium"])
             res = await self.call("start_stream", preset, timeout=10.0)
             if res.get("width") and res.get("height"):
-                self.width = int(res["width"])
-                self.height = int(res["height"])
+                self.stream_width = int(res["width"])
+                self.stream_height = int(res["height"])
+                if self.width <= 0 or self.height <= 0:
+                    self.width = self.stream_width
+                    self.height = self.stream_height
             self._stream_active = True
         return q
 

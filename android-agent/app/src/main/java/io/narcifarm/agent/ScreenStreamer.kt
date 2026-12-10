@@ -9,6 +9,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
+import android.os.Build
 import android.view.Surface
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
@@ -56,6 +57,40 @@ class ScreenStreamer(
         }
     }
 
+    private fun createAndConfigureEncoder(w: Int, h: Int, bitrate: Int, fps: Int): MediaCodec {
+        val hq = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+            setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+            setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
+        }
+        val mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        try {
+            mc.configure(hq, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            return mc
+        } catch (_: Throwable) {
+            try { mc.release() } catch (_: Throwable) {}
+        }
+
+        val fallback = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+        }
+        val fbMc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        fbMc.configure(fallback, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        return fbMc
+    }
+
     fun start(rawWidth: Int, rawHeight: Int, dpi: Int, maxSize: Int, bitrate: Int, fps: Int): Pair<Int, Int> {
         synchronized(lock) {
             stopStreamLocked()
@@ -69,15 +104,7 @@ class ScreenStreamer(
             streamWidth = w
             streamHeight = h
 
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-            }
-
-            val mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            mc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val mc = createAndConfigureEncoder(w, h, bitrate, fps)
             val inputSurface = mc.createInputSurface()
             mc.start()
 
@@ -88,7 +115,7 @@ class ScreenStreamer(
             running.set(true)
 
             worker = Thread({ drainLoop(mc) }, "narci-h264").apply { start() }
-            onLog("[stream] H.264 编码推流已启动 ${w}x${h} @${fps}fps")
+            onLog("[stream] H.264 编码推流已启动 ${w}x${h} @${fps}fps ${bitrate / 1_000_000}Mbps")
             return Pair(w, h)
         }
     }

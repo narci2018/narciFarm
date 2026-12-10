@@ -5,14 +5,19 @@ import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
+import android.util.DisplayMetrics
 import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.io.ByteArrayOutputStream
@@ -29,6 +34,8 @@ class NarciAccessibilityService : AccessibilityService() {
         fun isRunning(): Boolean = instance != null
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -39,7 +46,12 @@ class NarciAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
+        // 系统偶发回调 onInterrupt 不代表服务已停止，保留 instance 供继续派发
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
         instance = null
+        return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
@@ -47,39 +59,76 @@ class NarciAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun performTap(x: Float, y: Float): Boolean {
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
-        return dispatchSync(GestureDescription.Builder().addStroke(stroke).build(), 1500)
+    @Suppress("DEPRECATION")
+    private fun clampPoint(x: Float, y: Float): Pair<Float, Float> {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        val dm = DisplayMetrics()
+        wm?.defaultDisplay?.getRealMetrics(dm)
+        val maxW = if (dm.widthPixels > 10) (dm.widthPixels - 2).toFloat() else 10000f
+        val maxH = if (dm.heightPixels > 10) (dm.heightPixels - 2).toFloat() else 10000f
+        return Pair(x.coerceIn(1f, maxW), y.coerceIn(1f, maxH))
     }
 
-    fun performSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean {
+    fun performTap(x: Float, y: Float): String? {
+        val (cx, cy) = clampPoint(x, y)
+        val path = Path().apply { moveTo(cx, cy) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
+        return dispatchSync(GestureDescription.Builder().addStroke(stroke).build(), 2000)
+    }
+
+    fun performSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): String? {
+        val (sx, sy) = clampPoint(x1, y1)
+        val (exRaw, ey) = clampPoint(x2, y2)
+        val ex = if (sx == exRaw && sy == ey) (exRaw + 1f) else exRaw
         val path = Path().apply {
-            moveTo(x1, y1)
-            lineTo(x2, y2)
+            moveTo(sx, sy)
+            lineTo(ex, ey)
         }
         val dur = durationMs.coerceIn(50L, 5000L)
         val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
-        return dispatchSync(GestureDescription.Builder().addStroke(stroke).build(), dur + 1500)
+        return dispatchSync(GestureDescription.Builder().addStroke(stroke).build(), dur + 2000)
     }
 
-    private fun dispatchSync(gesture: GestureDescription, timeoutMs: Long): Boolean {
-        val latch = CountDownLatch(1)
-        var ok = false
-        val started = dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                ok = true
-                latch.countDown()
-            }
+    private fun dispatchSync(gesture: GestureDescription, timeoutMs: Long): String? {
+        var lastErr = "未知错误"
+        for (attempt in 0..1) {
+            val latch = CountDownLatch(1)
+            var resultErr: String? = "手势回调超时"
+            mainHandler.post {
+                val started = try {
+                    dispatchGesture(gesture, object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            resultErr = null
+                            latch.countDown()
+                        }
 
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                ok = false
-                latch.countDown()
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            resultErr = "系统取消手势(动画或界面切换中)"
+                            latch.countDown()
+                        }
+                    }, mainHandler)
+                } catch (e: Throwable) {
+                    resultErr = e.message ?: e.javaClass.simpleName
+                    false
+                }
+                if (!started) {
+                    if (resultErr == "手势回调超时") resultErr = "dispatchGesture返回false"
+                    latch.countDown()
+                }
             }
-        }, null)
-        if (!started) return false
-        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
-        return ok
+            val finished = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                lastErr = "手势执行等待超时"
+            } else if (resultErr == null) {
+                return null
+            } else {
+                lastErr = resultErr!!
+            }
+            if (attempt == 0) {
+                try { Thread.sleep(60) } catch (_: Throwable) {}
+            }
+        }
+        return lastErr
     }
 
     fun performText(text: String): Boolean {

@@ -184,19 +184,19 @@ class AgentForegroundService : Service() {
             when (action) {
                 "tap" -> {
                     val a11y = svc ?: throw IllegalStateException("手机未开启无障碍控制服务")
-                    val ok = a11y.performTap(params.getDouble("x").toFloat(), params.getDouble("y").toFloat())
-                    if (!ok) throw IllegalStateException("手势点击执行失败")
+                    val err = a11y.performTap(params.getDouble("x").toFloat(), params.getDouble("y").toFloat())
+                    if (err != null) throw IllegalStateException("手势点击失败: $err")
                 }
                 "swipe" -> {
                     val a11y = svc ?: throw IllegalStateException("手机未开启无障碍控制服务")
-                    val ok = a11y.performSwipe(
+                    val err = a11y.performSwipe(
                         params.getDouble("x1").toFloat(),
                         params.getDouble("y1").toFloat(),
                         params.getDouble("x2").toFloat(),
                         params.getDouble("y2").toFloat(),
                         params.optLong("duration_ms", 300L)
                     )
-                    if (!ok) throw IllegalStateException("手势滑动执行失败")
+                    if (err != null) throw IllegalStateException("手势滑动失败: $err")
                 }
                 "text" -> {
                     val a11y = svc ?: throw IllegalStateException("手机未开启无障碍控制服务")
@@ -261,8 +261,8 @@ class AgentForegroundService : Service() {
                         rawW,
                         rawH,
                         dpi,
-                        params.optInt("max_size", 960),
-                        params.optInt("bitrate", 3_000_000),
+                        params.optInt("max_size", 1440),
+                        params.optInt("bitrate", 8_000_000),
                         params.optInt("fps", 30)
                     )
                     data.put("width", w)
