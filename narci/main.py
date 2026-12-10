@@ -21,7 +21,7 @@ from .config import (CAPTURES_DIR, DATA_DIR, DEVICE_REFRESH_INTERVAL, HOST,
                      MAX_FPS, MAX_SIZE, PORT, PUBLISH_TEMPLATES_DIR,
                      SNAPSHOT_INTERVAL, STATIC_DIR, UPLOADS_DIR, VIDEO_BITRATE)
 from .events import bus
-from .ios_bridge import detect_toolchains, discover_usb_devices, install_go_ios, ios_hub
+from .ios_bridge import detect_toolchains, discover_usb_devices, install_go_ios, ios_hub, pair_usb_device
 from .mobile_agent import mobile_hub
 from .scrcpy_client import ScrcpyClient, ScrcpyClientError, ensure_jar_pushed, hub
 from .scrcpy_protocol import encode_set_clipboard, encode_set_display_power
@@ -370,6 +370,18 @@ async def api_ios_status():
 async def api_ios_usb():
     devs = await discover_usb_devices()
     return {"toolchains": detect_toolchains(), "devices": devs}
+
+
+@app.post("/api/ios/usb_pair")
+async def api_ios_usb_pair(body: dict = None):
+    body = body or {}
+    udid = str(body.get("udid") or "").strip()
+    if not udid:
+        raise HTTPException(400, "缺少 iOS 设备 UDID")
+    try:
+        return await pair_usb_device(udid)
+    except Exception as e:
+        raise HTTPException(502, str(e))
 
 
 @app.post("/api/ios/usb_attach")

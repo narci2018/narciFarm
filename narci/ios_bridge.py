@@ -324,6 +324,21 @@ def _find_free_port(start: int, used: set[int]) -> int:
     raise IosBridgeError(f"无法分配空闲本地转发端口 (起始 {start})")
 
 
+def _parse_json_lines(text: str) -> Any:
+    """从可能混有日志行的 stdout 文本中提取最后一个合法 JSON 对象或数组。"""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    with contextlib.suppress(json.JSONDecodeError):
+        return json.loads(raw)
+    for line in reversed(raw.splitlines()):
+        s = line.strip()
+        if s.startswith("{") or s.startswith("["):
+            with contextlib.suppress(json.JSONDecodeError):
+                return json.loads(s)
+    return None
+
+
 async def _run_cli(cmd: list[str], timeout: float = 8.0) -> tuple[int, str, str]:
     kwargs: dict[str, Any] = {}
     if os.name == "nt":
@@ -342,35 +357,52 @@ async def _run_cli(cmd: list[str], timeout: float = 8.0) -> tuple[int, str, str]
 
 
 async def discover_usb_devices() -> list[dict[str, Any]]:
-    """通过可用工具链探测通过 USB 连接的物理 iOS 设备。"""
+    """通过可用工具链探测通过 USB 连接的物理 iOS 设备（即使未信任配对也会保留）。"""
     tc = detect_toolchains()
     devices: dict[str, dict[str, Any]] = {}
 
     if tc["go_ios"]:
-        rc, out, _ = await _run_cli([tc["go_ios"], "list", "--details"])
-        if rc == 0 and out.strip():
-            try:
-                data = json.loads(out)
-                raw_list = data.get("deviceList", data) if isinstance(data, dict) else data
-                if isinstance(raw_list, list):
-                    for item in raw_list:
-                        if not isinstance(item, dict):
-                            continue
-                        udid = str(item.get("Udid") or item.get("udid") or "").strip()
-                        if not udid:
-                            continue
-                        devices[udid] = {
-                            "udid": udid,
-                            "name": str(item.get("DeviceName") or item.get("ProductType") or "iPhone"),
-                            "model": str(item.get("ProductType") or "iPhone"),
-                            "ios_version": str(item.get("ProductVersion") or ""),
-                            "source": "go-ios",
-                        }
-            except json.JSONDecodeError:
-                for line in out.splitlines():
-                    udid = line.strip()
-                    if udid and re.match(r"^[0-9A-Fa-f-]{16,45}$", udid):
-                        devices[udid] = {"udid": udid, "name": "iPhone", "model": "iPhone", "ios_version": "", "source": "go-ios"}
+        rc, out, _ = await _run_cli([tc["go_ios"], "list"], timeout=6.0)
+        udids: list[str] = []
+        parsed = _parse_json_lines(out) if rc == 0 else None
+        raw_list = parsed.get("deviceList", parsed) if isinstance(parsed, dict) else parsed
+        if isinstance(raw_list, list):
+            for item in raw_list:
+                if isinstance(item, str) and item.strip():
+                    udids.append(item.strip())
+                elif isinstance(item, dict):
+                    u = str(item.get("Udid") or item.get("udid") or "").strip()
+                    if u:
+                        udids.append(u)
+        elif rc == 0 and out.strip():
+            for line in out.splitlines():
+                u = line.strip()
+                if u and re.match(r"^[0-9A-Fa-f-]{16,45}$", u):
+                    udids.append(u)
+
+        for udid in udids:
+            irc, iout, ierr = await _run_cli([tc["go_ios"], "info", f"--udid={udid}"], timeout=4.0)
+            info = _parse_json_lines(iout) if irc == 0 else None
+            if isinstance(info, dict):
+                devices[udid] = {
+                    "udid": udid,
+                    "name": str(info.get("DeviceName") or info.get("ProductType") or "iPhone"),
+                    "model": str(info.get("ProductType") or "iPhone"),
+                    "ios_version": str(info.get("ProductVersion") or ""),
+                    "paired": True,
+                    "source": "go-ios",
+                }
+            else:
+                err_hint = (ierr or iout or "").strip()
+                devices[udid] = {
+                    "udid": udid,
+                    "name": "待信任配对 iPhone",
+                    "model": "iPhone",
+                    "ios_version": "",
+                    "paired": False,
+                    "pair_error": err_hint[:200],
+                    "source": "go-ios",
+                }
 
     if not devices and tc["tidevice"]:
         cmd = [sys.executable, "-m", "tidevice", "list", "--json"] if _python_module_exists("tidevice") else ["tidevice", "list", "--json"]
@@ -389,6 +421,7 @@ async def discover_usb_devices() -> list[dict[str, Any]]:
                                 "name": str(item.get("name") or item.get("market_name") or "iPhone"),
                                 "model": str(item.get("market_name") or item.get("product_type") or "iPhone"),
                                 "ios_version": str(item.get("product_version") or ""),
+                                "paired": True,
                                 "source": "tidevice",
                             }
 
@@ -409,6 +442,7 @@ async def discover_usb_devices() -> list[dict[str, Any]]:
                                 "name": str(item.get("DeviceName") or "iPhone"),
                                 "model": str(item.get("ProductType") or "iPhone"),
                                 "ios_version": str(item.get("ProductVersion") or ""),
+                                "paired": True,
                                 "source": "pymobiledevice3",
                             }
 
@@ -419,9 +453,51 @@ async def discover_usb_devices() -> list[dict[str, Any]]:
                 udid = line.strip()
                 if not udid:
                     continue
-                devices[udid] = {"udid": udid, "name": "iPhone", "model": "iPhone", "ios_version": "", "source": "libimobiledevice"}
+                devices[udid] = {
+                    "udid": udid,
+                    "name": "iPhone",
+                    "model": "iPhone",
+                    "ios_version": "",
+                    "paired": True,
+                    "source": "libimobiledevice",
+                }
 
     return list(devices.values())
+
+
+async def pair_usb_device(udid: str) -> dict[str, Any]:
+    """向 USB 连接的 iPhone 触发“信任此电脑”配对弹窗并校验配对结果。"""
+    tc = detect_toolchains()
+    if tc["go_ios"]:
+        cmd = [tc["go_ios"], "pair", f"--udid={udid}"]
+    elif tc["tidevice"]:
+        base = [sys.executable, "-m", "tidevice"] if _python_module_exists("tidevice") else ["tidevice"]
+        cmd = base + ["-u", udid, "pair"]
+    elif tc["pymobiledevice3"]:
+        base = [sys.executable, "-m", "pymobiledevice3"] if _python_module_exists("pymobiledevice3") else ["pymobiledevice3"]
+        cmd = base + ["lockdown", "pair", "--udid", udid]
+    elif tc["idevice_id"]:
+        idevicepair = _find_tool_binary(("idevicepair.exe", "idevicepair"))
+        if not idevicepair:
+            raise IosBridgeError("未找到配对命令工具 (go-ios / tidevice / pymobiledevice3 / idevicepair)")
+        cmd = [idevicepair, "-u", udid, "pair"]
+    else:
+        raise IosBridgeError("未检测到可用 iOS 工具链")
+
+    rc, out, err = await _run_cli(cmd, timeout=20.0)
+    combined = f"{out}\n{err}".strip()
+    if rc == 0:
+        bus.info(f"iOS USB 信任配对成功: {udid}")
+        return {"ok": True, "udid": udid, "message": "信任配对成功，设备信息已可读取"}
+
+    low = combined.lower()
+    if "passwordprotected" in low or "passcode" in low:
+        msg = "手机处于锁屏/密码保护状态：请先解锁 iPhone，再点一次「触发信任配对」并在手机屏幕点「信任」"
+    elif "pairingdialogresponsepending" in low or "userdeniedpairing" in low or "invalidhostid" in low:
+        msg = "请在已解锁的 iPhone 屏幕上点击「信任此电脑」并输入锁屏密码后，再点击一次「触发信任配对」或刷新"
+    else:
+        msg = f"配对未完成 ({rc}): {combined[:220]}"
+    return {"ok": False, "udid": udid, "message": msg}
 
 
 class IosSession:
@@ -1158,8 +1234,32 @@ class IosHub:
 
         try:
             if tc["go_ios"]:
+                irc, _iout, _ierr = await _run_cli([tc["go_ios"], "info", f"--udid={udid}"], timeout=4.0)
+                if irc != 0:
+                    raise IosBridgeError("该 iPhone 尚未信任此电脑，请先解锁手机点击「触发信任配对」并在手机屏幕点「信任」")
                 if start_wda:
-                    procs.append(subprocess.Popen([tc["go_ios"], "runwda", f"--udid={udid}"], **kwargs))
+                    arc, aout, _ = await _run_cli([tc["go_ios"], "apps", f"--udid={udid}"], timeout=8.0)
+                    wda_bid = ""
+                    if arc == 0 and aout:
+                        parsed_apps = _parse_json_lines(aout)
+                        if isinstance(parsed_apps, list):
+                            for a in parsed_apps:
+                                bid = str((a.get("CFBundleIdentifier") or a.get("bundleId") or "") if isinstance(a, dict) else a)
+                                if "webdriveragentrunner" in bid.lower() or bid.lower().endswith(".wda.runner"):
+                                    wda_bid = bid
+                                    break
+                        if not wda_bid:
+                            m = re.search(r"([A-Za-z0-9_.-]*WebDriverAgentRunner[A-Za-z0-9_.-]*)", aout, re.IGNORECASE)
+                            if m:
+                                wda_bid = m.group(1)
+                    if not wda_bid:
+                        raise IosBridgeError("手机尚未安装已签名的 WebDriverAgentRunner App，请先安装并信任证书后再拉起")
+                    procs.append(subprocess.Popen([
+                        tc["go_ios"], "runwda", f"--udid={udid}",
+                        f"--bundleid={wda_bid}",
+                        f"--testrunnerbundleid={wda_bid}",
+                        "--xctestconfig=WebDriverAgentRunner.xctest",
+                    ], **kwargs))
                 procs.append(subprocess.Popen([tc["go_ios"], "forward", f"--udid={udid}", str(wda_port), "8100"], **kwargs))
                 procs.append(subprocess.Popen([tc["go_ios"], "forward", f"--udid={udid}", str(mjpeg_port), "9100"], **kwargs))
             elif tc["tidevice"]:

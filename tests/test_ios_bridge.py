@@ -347,3 +347,46 @@ def test_ios_scan_lan_auto_and_invalid_cidr(api, monkeypatch):
 
     r_bad = tc.post("/api/ios/scan_lan", json={"cidr": "not-a-cidr"}, headers=headers)
     assert r_bad.status_code == 400
+
+
+def test_discover_unpaired_usb_and_pair_endpoint(api, monkeypatch):
+    tc, headers = api
+    from narci import ios_bridge
+
+    monkeypatch.setattr(ios_bridge, "detect_toolchains", lambda: {
+        "go_ios": "ios.exe",
+        "tidevice": False,
+        "pymobiledevice3": False,
+        "libimobiledevice": False,
+    })
+
+    pair_calls = {"count": 0}
+
+    async def _fake_cli(cmd, timeout=8.0):
+        sub = cmd[1] if len(cmd) > 1 else ""
+        if sub == "list":
+            return 0, '{"deviceList":["00008101001869990283001E"]}\n', ""
+        if sub == "info":
+            return 1, "", '{"level":"ERROR","err":"ReadPair failed"}'
+        if sub == "pair":
+            pair_calls["count"] += 1
+            if pair_calls["count"] == 1:
+                return 1, "", "PairingDialogResponsePending"
+            return 0, "Paired", ""
+        return 1, "", "unknown"
+
+    monkeypatch.setattr(ios_bridge, "_run_cli", _fake_cli)
+
+    r_usb = tc.get("/api/ios/usb", headers=headers)
+    assert r_usb.status_code == 200
+    devs = r_usb.json()["devices"]
+    assert len(devs) == 1
+    assert devs[0]["udid"] == "00008101001869990283001E"
+    assert devs[0]["paired"] is False
+
+    r_p1 = tc.post("/api/ios/usb_pair", json={"udid": "00008101001869990283001E"}, headers=headers)
+    assert r_p1.status_code == 200 and r_p1.json()["ok"] is False
+    assert "信任此电脑" in r_p1.json()["message"]
+
+    r_p2 = tc.post("/api/ios/usb_pair", json={"udid": "00008101001869990283001E"}, headers=headers)
+    assert r_p2.status_code == 200 and r_p2.json()["ok"] is True

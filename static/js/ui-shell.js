@@ -624,6 +624,7 @@
     const iosInstallGoIosBtn = document.getElementById('ios-install-goios');
     const iosUsbSel = document.getElementById('ios-usb-select');
     const iosUsbRefreshBtn = document.getElementById('ios-usb-refresh');
+    const iosUsbPairBtn = document.getElementById('ios-usb-pair');
     const iosUsbStartWdaChk = document.getElementById('ios-usb-start-wda');
     const iosUsbAttachBtn = document.getElementById('ios-usb-attach');
     const iosProtoSel = document.getElementById('ios-proto-select');
@@ -778,10 +779,15 @@
         const usbDevs = (usb && Array.isArray(usb.devices)) ? usb.devices : [];
         if (iosUsbSel) {
           iosUsbSel.innerHTML = usbDevs.length
-            ? usbDevs.map((d) => `<option value="${d.udid}">${d.name || d.model || 'iPhone'} · ${d.ios_version ? 'iOS ' + d.ios_version + ' · ' : ''}${d.udid.slice(0, 12)}</option>`).join('')
-            : '<option value="">未检测到 USB 连接的 iOS 设备（或缺少 go-ios/tidevice/pymobiledevice3）</option>';
+            ? usbDevs.map((d) => {
+                const pairTag = d.paired === false ? '[待信任配对] ' : '';
+                const ver = d.ios_version ? `iOS ${d.ios_version} · ` : '';
+                return `<option value="${d.udid}">${pairTag}${d.name || d.model || 'iPhone'} · ${ver}${d.udid.slice(0, 14)}</option>`;
+              }).join('')
+            : '<option value="">未检测到 USB 连接的 iOS 设备（请检查数据线与 Apple 驱动）</option>';
           iosUsbSel.disabled = usbDevs.length === 0;
         }
+        if (iosUsbPairBtn) iosUsbPairBtn.disabled = usbDevs.length === 0;
         if (iosUsbAttachBtn) iosUsbAttachBtn.disabled = usbDevs.length === 0;
 
         const onlineIos = (st && Array.isArray(st.devices)) ? st.devices : [];
@@ -1021,6 +1027,26 @@
     }
 
     if (iosUsbRefreshBtn) iosUsbRefreshBtn.onclick = refreshIosTabData;
+
+    if (iosUsbPairBtn) {
+      iosUsbPairBtn.onclick = async () => {
+        const udid = iosUsbSel ? iosUsbSel.value : '';
+        if (!udid) return;
+        iosUsbPairBtn.disabled = true;
+        iosUsbPairBtn.textContent = '配对中...';
+        try {
+          const r = await API.post('/api/ios/usb_pair', { udid });
+          showResult(r.message || (r.ok ? '配对成功' : '配对未完成'));
+          if (typeof toast === 'function') toast(r.message || '配对完成', r.ok ? 'ok' : 'warn', 6000);
+          await refreshIosTabData();
+        } catch (e) {
+          showResult(`触发配对失败: ${e.message || e}`);
+        } finally {
+          iosUsbPairBtn.disabled = false;
+          iosUsbPairBtn.textContent = '触发信任配对';
+        }
+      };
+    }
 
     if (iosInstallGoIosBtn) {
       iosInstallGoIosBtn.onclick = async () => {

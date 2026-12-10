@@ -1394,12 +1394,15 @@
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
             </button>
           </div>
-          <div class="lan-row" style="margin-top:4px;justify-content:space-between">
+          <div class="lan-row" style="margin-top:4px;justify-content:space-between;flex-wrap:wrap">
             <label class="chk">
               <input type="checkbox" id="ios-usb-start-wda">
               <span>自动拉起手机端 WDA（需提前签名安装 WDA Runner）</span>
             </label>
-            <button id="ios-usb-attach" type="button" class="btn primary">USB 转发并接入</button>
+            <div style="display:flex;gap:6px">
+              <button id="ios-usb-pair" type="button" class="btn">触发信任配对</button>
+              <button id="ios-usb-attach" type="button" class="btn primary">USB 转发并接入</button>
+            </div>
           </div>
         </div>
 
