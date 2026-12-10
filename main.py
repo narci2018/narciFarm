@@ -145,7 +145,8 @@ def main() -> None:
     from narci.main import app
     import uvicorn
     config = uvicorn.Config(app, host=args.host, port=args.port,
-                            log_level="warning", log_config=None)
+                            log_level="warning", log_config=None,
+                            ws_ping_interval=None, ws_ping_timeout=None)
     server = uvicorn.Server(config)
     server_holder["server"] = server
     app.state.server = server  # 供 /api/shutdown 优雅停机

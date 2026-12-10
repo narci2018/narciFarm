@@ -215,8 +215,8 @@ class AgentForegroundService : Service() {
                 }
                 "text" -> {
                     val a11y = svc ?: throw IllegalStateException("手机未开启无障碍控制服务")
-                    val ok = a11y.performText(params.optString("text", ""))
-                    if (!ok) throw IllegalStateException("未找到可输入文本框或粘贴失败")
+                    val err = a11y.performText(params.optString("text", ""))
+                    if (err != null) throw IllegalStateException(err)
                 }
                 "key" -> {
                     val a11y = svc ?: throw IllegalStateException("手机未开启无障碍控制服务")

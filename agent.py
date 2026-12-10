@@ -27,7 +27,14 @@ def main() -> None:
         os.environ["NARCI_AGENT_SECRET"] = args.secret
 
     print(f"narciFarm Agent 启动: 中心={args.center} 端口={args.port}", flush=True)
-    uvicorn.run(get_app(), host=BIND, port=args.port, log_level="warning")
+    uvicorn.run(
+        get_app(),
+        host=BIND,
+        port=args.port,
+        log_level="warning",
+        ws_ping_interval=None,
+        ws_ping_timeout=None,
+    )
 
 
 if __name__ == "__main__":

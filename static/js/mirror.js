@@ -415,7 +415,6 @@ class Mirror {
     const startGesture = (nx, ny) => {
       this._gesture = { x0: nx, y0: ny, t0: performance.now(), moved: false };
       this.ensureAudioContext();
-      this._focusIme();
     };
     const moveGesture = (e) => {
       if (this.closed) return;
@@ -432,7 +431,6 @@ class Mirror {
         if (this.closed) return;
         if (this.cropMode) { this._cropStart(e); return; }
         if (this.fallback) return;
-        e.preventDefault();
         try { cv.setPointerCapture(e.pointerId); } catch (err) { /* 捕获失败不丢弃手势 */ }
         const { nx, ny } = this._norm(e);
         startGesture(nx, ny);
@@ -451,7 +449,6 @@ class Mirror {
         if (this.closed) return;
         if (this.cropMode) { this._cropStart(e); return; }
         if (this.fallback) return;
-        e.preventDefault();
         const { nx, ny } = this._norm(e);
         startGesture(nx, ny);
         Diag.press('mouse');
@@ -503,11 +500,21 @@ class Mirror {
     if (this._imeEl && this._imeEl.parentNode) {
       this._imeEl.parentNode.removeChild(this._imeEl);
     }
+    const KEY_MAP = {
+      Backspace: 'delete',
+      Enter: 'enter',
+      Tab: 'tab',
+      Home: 'home',
+      ArrowUp: 19,
+      ArrowDown: 20,
+      ArrowLeft: 21,
+      ArrowRight: 22,
+    };
     const ime = document.createElement('input');
     ime.type = 'text';
     ime.autocomplete = 'off';
     ime.setAttribute('aria-label', '投屏键盘代理输入框');
-    ime.style.cssText = 'position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none;border:0;padding:0;';
+    ime.style.cssText = 'position:absolute;left:50%;bottom:8px;width:2px;height:2px;opacity:0.01;pointer-events:none;border:0;padding:0;';
     this.stage.appendChild(ime);
     this._imeEl = ime;
 
@@ -561,17 +568,7 @@ class Mirror {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
         return;
       }
-      const keyMap = {
-        Backspace: 'delete',
-        Enter: 'enter',
-        Tab: 'tab',
-        Home: 'home',
-        ArrowUp: 19,
-        ArrowDown: 20,
-        ArrowLeft: 21,
-        ArrowRight: 22,
-      };
-      const mapped = keyMap[e.key];
+      const mapped = KEY_MAP[e.key];
       if (mapped) {
         e.preventDefault();
         this._flushKeyBuf();
@@ -591,7 +588,11 @@ class Mirror {
       if (e.isComposing || this._imeComposing) return;
       this.ensureAudioContext();
       if (e.key === 'Escape' || e.ctrlKey || e.metaKey) return;
-      const mapped = keyMap[e.key];
+      if (e.key === 'Process' || e.keyCode === 229) {
+        this._focusIme();
+        return;
+      }
+      const mapped = KEY_MAP[e.key];
       if (mapped) {
         e.preventDefault();
         this._flushKeyBuf();
@@ -599,7 +600,7 @@ class Mirror {
         this._focusIme();
         return;
       }
-      if (e.key && e.key.length === 1 && !e.altKey) {
+      if (e.key && e.key.length === 1 && !e.altKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         queueText(e.key);
         this._focusIme();
@@ -634,7 +635,7 @@ class Mirror {
       this.inject('tap', p);
       this._record(Object.assign({ type: 'tap' }, p));
     }
-    setTimeout(() => this._focusIme(), 0);
+    setTimeout(() => this._focusIme(), 30);
   }
 
   // 框选模式：拖出矩形 -> 回调 onCrop(设备坐标系的矩形)
@@ -713,6 +714,10 @@ class Mirror {
 
   /* 中文等非 ASCII 文本: 写入设备剪贴板并立即执行粘贴（需手机焦点在输入框、实时投屏模式） */
   pasteText(text) {
+    if (this.serial && this.serial.startsWith('apk:')) {
+      this.sendText(text);
+      return true;
+    }
     if (this.fallback || !this.ws || this.ws.readyState !== 1) return false;
     this.ws.send(JSON.stringify({ action: 'set_clipboard', text, paste: true }));
     return true;

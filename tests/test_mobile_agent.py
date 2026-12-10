@@ -250,3 +250,101 @@ def test_mobile_agent_rpc_and_mirror(api, monkeypatch):
     finally:
         mobile_hub.unregister(serial, sess)
         assert mobile_hub.get(serial) is None
+
+
+def test_mobile_session_send_lock_concurrent_writes():
+    async def _run():
+        in_flight = 0
+        overlap = False
+        sent: list[dict] = []
+        sess_holder: list = []
+
+        class GuardWS:
+            async def send_json(self, msg: dict) -> None:
+                nonlocal in_flight, overlap
+                in_flight += 1
+                if in_flight > 1:
+                    overlap = True
+                try:
+                    await asyncio.sleep(0.01)
+                    sent.append(msg)
+                    if msg.get("type") == "cmd":
+                        sess_holder[0].resolve({"type": "resp", "id": msg["id"], "ok": True, "data": {}})
+                finally:
+                    in_flight -= 1
+
+            async def close(self) -> None:
+                return None
+
+        sess = mobile_hub.register(GuardWS(), {"type": "hello", "device_id": "lock_test_01"})
+        sess_holder.append(sess)
+        try:
+            await asyncio.gather(
+                sess.send_json({"type": "pong", "ts": 1}),
+                sess.call("tap", {"x": 10, "y": 20}),
+                sess.send_json({"type": "pong", "ts": 2}),
+            )
+            assert overlap is False
+            assert len(sent) == 3
+        finally:
+            mobile_hub.unregister(sess.serial, sess)
+
+    asyncio.run(_run())
+
+
+def test_mobile_mirror_stats_and_failed_command_do_not_drop_stream(api, monkeypatch):
+    tc, headers = api
+    sess_holder: list = []
+
+    class FakeAgentWS:
+        async def send_json(self, msg: dict) -> None:
+            action = msg["action"]
+            sess = sess_holder[0]
+            req_id = msg["id"]
+            if action == "start_stream":
+                sess.resolve({"type": "resp", "id": req_id, "ok": True, "data": {"width": 720, "height": 1600}})
+                loop = asyncio.get_running_loop()
+                loop.call_soon(sess.on_binary, b"\x03\x00\x00\x00\x01\x67\x42\x00\x1f")
+            elif action == "text":
+                sess.resolve({"type": "resp", "id": req_id, "ok": False, "error": "未找到可输入文本框"})
+            else:
+                sess.resolve({"type": "resp", "id": req_id, "ok": True, "data": {}})
+
+        async def close(self) -> None:
+            return None
+
+    sess = mobile_hub.register(FakeAgentWS(), {
+        "type": "hello",
+        "device_id": "mirror_resilient_01",
+        "model": "Xiaomi 14",
+        "width": 1080,
+        "height": 2400,
+        "accessibility": True,
+        "projection": True,
+    })
+    sess_holder.append(sess)
+    serial = sess.serial
+    try:
+        auth_token = headers["Authorization"].split()[1]
+        with tc.websocket_connect(f"/ws/mirror/{serial}?token={auth_token}&quality=medium") as mws:
+            first_msgs = [mws.receive(), mws.receive(), mws.receive()]
+            assert any(m.get("bytes") and m["bytes"][0] == 0x03 for m in first_msgs)
+
+            # A failed text/clipboard action and stats query must NOT tear down the mirror WS
+            mws.send_json({"action": "set_clipboard", "text": "测试", "paste": True})
+            mws.send_json({"action": "stats"})
+            stats_msg = None
+            for _ in range(5):
+                pkt = mws.receive()
+                if pkt.get("text") and '"stats"' in pkt["text"]:
+                    stats_msg = pkt["text"]
+                    break
+            assert stats_msg is not None
+
+            # Subsequent binary frame pushed through subscriber queue arrives intact
+            q = next(iter(sess._subscribers))
+            q.put_nowait(("bytes", b"\x01\x01\x00\x00\x00\x00\x00\x00\x00\x02\x65\x88"))
+            nxt = mws.receive()
+            assert nxt.get("bytes") is not None and nxt["bytes"][0] == 0x01
+    finally:
+        mobile_hub.unregister(serial, sess)

@@ -377,7 +377,7 @@ async def ws_mobile_agent(ws: WebSocket):
             width=sess.width,
             height=sess.height,
         )
-        await ws.send_json({"type": "welcome", "serial": sess.serial})
+        await sess.send_json({"type": "welcome", "serial": sess.serial})
 
         while True:
             msg = await ws.receive()
@@ -397,7 +397,7 @@ async def ws_mobile_agent(ws: WebSocket):
                     sess.resolve(payload)
                 elif mtype == "ping":
                     sess.update_meta(payload)
-                    await ws.send_json({"type": "pong", "ts": time.time()})
+                    await sess.send_json({"type": "pong", "ts": time.time()})
     except WebSocketDisconnect:
         pass
     except Exception as e:
@@ -1381,10 +1381,11 @@ async def ws_mirror(ws: WebSocket, serial: str):
             await ws.close()
             db.end_usage_session(usage_id)
             return
-        writer_task = asyncio.create_task(_mirror_writer(ws, queue))
+        send_lock = asyncio.Lock()
         if sess.width:
             await ws.send_json({"type": "session", "width": sess.width, "height": sess.height})
         await ws.send_json({"type": "device", "name": sess.model, "fps": round(sess.fps(), 1)})
+        writer_task = asyncio.create_task(_mirror_writer(ws, queue, send_lock))
         try:
             while True:
                 msg = await ws.receive()
@@ -1397,19 +1398,26 @@ async def ws_mirror(ws: WebSocket, serial: str):
                     data = json.loads(text)
                     act = data.get("action")
                     if act == "stats":
-                        await ws.send_json({
-                            "type": "stats",
-                            "fps": round(sess.fps(), 1),
-                            "frames": 0,
-                            "width": sess.width,
-                            "height": sess.height,
-                        })
+                        async with send_lock:
+                            await ws.send_json({
+                                "type": "stats",
+                                "fps": round(sess.fps(), 1),
+                                "frames": 0,
+                                "width": sess.width,
+                                "height": sess.height,
+                            })
                     elif act in ("tap", "swipe", "text", "key"):
-                        _booking_guard(serial, user)
-                        await _input_action(serial, act, data)
+                        try:
+                            _booking_guard(serial, user)
+                            await _input_action(serial, act, data)
+                        except Exception as e:  # noqa: BLE001
+                            bus.error(f"[{serial}] 处理投屏指令 {act} 失败: {e}")
                     elif act == "set_clipboard" and data.get("paste") and data.get("text"):
-                        _booking_guard(serial, user)
-                        await _input_action(serial, "text", {"text": str(data["text"])})
+                        try:
+                            _booking_guard(serial, user)
+                            await _input_action(serial, "text", {"text": str(data["text"])})
+                        except Exception as e:  # noqa: BLE001
+                            bus.error(f"[{serial}] 处理投屏指令 {act} 失败: {e}")
         except WebSocketDisconnect:
             pass
         finally:
@@ -1434,11 +1442,12 @@ async def ws_mirror(ws: WebSocket, serial: str):
         return
 
     queue = hub.subscribe(serial)
-    writer_task = asyncio.create_task(_mirror_writer(ws, queue))
+    send_lock = asyncio.Lock()
     if client.width:
         await ws.send_json({"type": "session", "width": client.width, "height": client.height})
     await ws.send_json({"type": "device", "name": client.device_name,
                         "fps": round(client.fps(), 1)})
+    writer_task = asyncio.create_task(_mirror_writer(ws, queue, send_lock))
     bus.info(f"[{serial}] 投屏连接打开 (control={control}, 观看者={hub.refs(serial)})")
 
     try:
@@ -1457,21 +1466,24 @@ async def ws_mirror(ws: WebSocket, serial: str):
                 continue
             try:
                 _booking_guard(serial, user)
-                await _handle_ws_command(ws, client, data)
+                await _handle_ws_command(ws, client, data, send_lock)
             except HTTPException as e:
                 bus.warn(f"[{serial}] 预约守卫拦截: {e.detail}")
                 with suppress(Exception):
-                    await ws.send_json({"type": "error", "msg": e.detail})
+                    async with send_lock:
+                        await ws.send_json({"type": "error", "msg": e.detail})
             except Exception as e:  # noqa: BLE001 - 注入失败必须呈现给前端而非断流
                 bus.error(f"[{serial}] 处理指令 {data.get('action')} 失败: {type(e).__name__}: {e}")
                 with suppress(Exception):
-                    await ws.send_json({"type": "error", "msg": f"注入失败: {e}"})
+                    async with send_lock:
+                        await ws.send_json({"type": "error", "msg": f"注入失败: {e}"})
     except WebSocketDisconnect:
         pass
     except Exception as e:  # noqa: BLE001 - 接收循环异常也不能无声吞掉
         bus.error(f"[{serial}] 投屏 WS 异常: {type(e).__name__}: {e}")
         with suppress(Exception):
-            await ws.send_json({"type": "error", "msg": f"投屏通道异常: {e}"})
+            async with send_lock:
+                await ws.send_json({"type": "error", "msg": f"投屏通道异常: {e}"})
     finally:
         db.end_usage_session(usage_id)
         hub.unsubscribe(serial, queue)
@@ -1480,15 +1492,22 @@ async def ws_mirror(ws: WebSocket, serial: str):
         await hub.release(serial)
 
 
-async def _mirror_writer(ws: WebSocket, queue: asyncio.Queue) -> None:
+async def _mirror_writer(ws: WebSocket, queue: asyncio.Queue, send_lock: Optional[asyncio.Lock] = None) -> None:
     """向单个观看者推帧；推送失败必须收尾关连接（否则画面静默冻结）。"""
     try:
         while True:
             kind, data = await queue.get()
-            if kind == "json":
-                await ws.send_json(data)
+            if send_lock is not None:
+                async with send_lock:
+                    if kind == "json":
+                        await ws.send_json(data)
+                    else:
+                        await ws.send_bytes(data)
             else:
-                await ws.send_bytes(data)
+                if kind == "json":
+                    await ws.send_json(data)
+                else:
+                    await ws.send_bytes(data)
     except asyncio.CancelledError:
         raise
     except Exception as e:  # noqa: BLE001
@@ -1497,7 +1516,9 @@ async def _mirror_writer(ws: WebSocket, queue: asyncio.Queue) -> None:
             await ws.close()
 
 
-async def _handle_ws_command(ws: WebSocket, client: ScrcpyClient, data: dict) -> None:
+async def _handle_ws_command(
+    ws: WebSocket, client: ScrcpyClient, data: dict, send_lock: Optional[asyncio.Lock] = None
+) -> None:
     """WS 仅承载视频与少量辅助命令。交互注入统一走 HTTP /api/input（与批量同路，可靠且全量留痕）。
 
     保留: stats(前端帧率显示) / set_clipboard(走 scrcpy 控制通道)。
@@ -1505,8 +1526,13 @@ async def _handle_ws_command(ws: WebSocket, client: ScrcpyClient, data: dict) ->
     action = data.get("action")
 
     if action == "stats":
-        await ws.send_json({"type": "stats", "fps": round(client.fps(), 1),
-                            "frames": client.frames, "width": client.width, "height": client.height})
+        payload = {"type": "stats", "fps": round(client.fps(), 1),
+                   "frames": client.frames, "width": client.width, "height": client.height}
+        if send_lock is not None:
+            async with send_lock:
+                await ws.send_json(payload)
+        else:
+            await ws.send_json(payload)
         return
 
     if action == "screen_power":
@@ -1525,7 +1551,12 @@ async def _handle_ws_command(ws: WebSocket, client: ScrcpyClient, data: dict) ->
     # 其余动作一律拒绝, 引导走 HTTP 统一入口
     bus.warn(f"[{client.serial}] WS 收到不支持的操作 {action}（请走 /api/input）")
     with suppress(Exception):
-        await ws.send_json({"type": "error", "msg": f"操作 {action} 应走 HTTP /api/input（前端版本过旧请刷新页面）"})
+        err_payload = {"type": "error", "msg": f"操作 {action} 应走 HTTP /api/input（前端版本过旧请刷新页面）"}
+        if send_lock is not None:
+            async with send_lock:
+                await ws.send_json(err_payload)
+        else:
+            await ws.send_json(err_payload)
 
 
 _shutdown_watchdog_started = False
@@ -3132,4 +3163,11 @@ async def index():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("narci.main:app", host=HOST, port=PORT, log_level="warning")
+    uvicorn.run(
+        "narci.main:app",
+        host=HOST,
+        port=PORT,
+        log_level="warning",
+        ws_ping_interval=None,
+        ws_ping_timeout=None,
+    )

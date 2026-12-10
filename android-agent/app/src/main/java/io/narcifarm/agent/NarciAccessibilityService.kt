@@ -147,52 +147,82 @@ class NarciAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun <T> runOnMainSync(timeoutMs: Long = 2000L, defaultVal: T, block: () -> T): T {
+    private fun setClipboardOnMain(text: String): Boolean {
+        val apply = {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("narci", text))
+            cm != null
+        }
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            return try { block() } catch (_: Throwable) { defaultVal }
+            return try { apply() } catch (_: Throwable) { false }
         }
         val latch = CountDownLatch(1)
-        var res = defaultVal
+        var ok = false
         mainHandler.post {
-            res = try { block() } catch (_: Throwable) { defaultVal }
+            ok = try { apply() } catch (_: Throwable) { false }
             latch.countDown()
         }
-        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
-        return res
+        latch.await(500L, TimeUnit.MILLISECONDS)
+        return ok
     }
 
-    private fun supportsSetText(node: AccessibilityNodeInfo): Boolean {
+    private fun isEditableNode(node: AccessibilityNodeInfo): Boolean {
         if (node.isEditable) return true
         val cls = node.className?.toString() ?: ""
-        if (cls.contains("EditText", ignoreCase = true)) return true
-        return node.actionList.any {
-            it.id == AccessibilityNodeInfo.ACTION_SET_TEXT || it.id == AccessibilityNodeInfo.ACTION_PASTE
+        if (cls.contains("EditText", ignoreCase = true) || cls.contains("AutoComplete", ignoreCase = true)) {
+            return true
         }
+        return node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
+    }
+
+    private fun findEditableInTree(root: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (root == null) return null
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && isEditableNode(focused)) return focused
+
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.addLast(root to 0)
+        var visited = 0
+        var fallbackCandidate: AccessibilityNodeInfo? = null
+        while (queue.isNotEmpty() && visited < 80) {
+            val (node, depth) = queue.removeFirst()
+            visited++
+            if (isEditableNode(node) && node.isVisibleToUser && node.isEnabled) {
+                if (node.isFocused) return node
+                if (fallbackCandidate == null && node.isFocusable) {
+                    fallbackCandidate = node
+                }
+            }
+            if (depth >= 10) continue
+            val count = node.childCount.coerceAtMost(32)
+            for (i in 0 until count) {
+                val child = node.getChild(i) ?: continue
+                queue.addLast(child to (depth + 1))
+            }
+        }
+        return fallbackCandidate
     }
 
     private fun findEditableTarget(): AccessibilityNodeInfo? {
         val globalFocus = super.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        if (globalFocus != null && supportsSetText(globalFocus)) return globalFocus
+        if (globalFocus != null && isEditableNode(globalFocus)) return globalFocus
 
         val activeRoot = rootInActiveWindow
-        if (activeRoot != null) {
-            findFocusedEditable(activeRoot)?.let { return it }
-            findFirstEditable(activeRoot)?.let { return it }
-        }
+        findEditableInTree(activeRoot)?.let { return it }
 
-        val appWindows = windows
-            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-            .sortedByDescending { if (it.isActive || it.isFocused) 1 else 0 }
-        for (w in appWindows) {
-            val wr = w.root ?: continue
-            findFocusedEditable(wr)?.let { return it }
-            findFirstEditable(wr)?.let { return it }
+        val topAppWindow = windows
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && (it.isActive || it.isFocused) }
+            .firstOrNull()
+        val topRoot = topAppWindow?.root
+        if (topRoot != null && topRoot != activeRoot) {
+            findEditableInTree(topRoot)?.let { return it }
         }
         return null
     }
 
-    fun performText(text: String): Boolean = runOnMainSync(defaultVal = false) {
-        val target = findEditableTarget() ?: return@runOnMainSync false
+    fun performText(text: String): String? {
+        val target = findEditableTarget()
+            ?: return "未找到可输入文本框，请先点击手机输入框弹出光标"
         if (!target.isFocused) {
             target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         }
@@ -213,18 +243,22 @@ class NarciAccessibilityService : AccessibilityService() {
                 putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, newPos)
             }
             target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
-            return@runOnMainSync true
+            return null
         }
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        cm?.setPrimaryClip(ClipData.newPlainText("narci", text))
-        target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        if (setClipboardOnMain(text)) {
+            try { Thread.sleep(30) } catch (_: Throwable) {}
+            if (target.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
+                return null
+            }
+        }
+        return "当前输入框不支持直接输入或粘贴"
     }
 
-    private fun performBackspace(): Boolean = runOnMainSync(defaultVal = false) {
-        val target = findEditableTarget() ?: return@runOnMainSync false
+    private fun performBackspace(): Boolean {
+        val target = findEditableTarget() ?: return false
         val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText
         val cur = if (showingHint) "" else (target.text?.toString() ?: "")
-        if (cur.isEmpty()) return@runOnMainSync true
+        if (cur.isEmpty()) return true
         val rawStart = target.textSelectionStart
         val rawEnd = target.textSelectionEnd
         val selStart = if (rawStart in 0..cur.length) rawStart else cur.length
@@ -238,51 +272,52 @@ class NarciAccessibilityService : AccessibilityService() {
             cutStart = selStart - 1
             cutEnd = selStart
         } else {
-            return@runOnMainSync true
+            return true
         }
         val nextText = cur.substring(0, cutStart) + cur.substring(cutEnd)
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, nextText)
         }
-        if (!target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return@runOnMainSync false
+        if (!target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return false
         val selArgs = Bundle().apply {
             putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cutStart)
             putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cutStart)
         }
         target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
-        true
+        return true
     }
 
-    private fun performEnter(): Boolean = runOnMainSync(defaultVal = false) {
+    private fun performEnter(): Boolean {
         val target = findEditableTarget()
         if (target != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
-                return@runOnMainSync true
+                return true
             }
         }
-        performText("\n")
+        return performText("\n") == null
     }
 
-    private fun findFocusedEditable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        if (focused != null && supportsSetText(focused)) return focused
-        return null
-    }
-
-    private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (node == null) return null
-        if (supportsSetText(node) && node.isFocusable) return node
-        for (i in 0 until node.childCount) {
-            val hit = findFirstEditable(node.getChild(i))
-            if (hit != null) return hit
+    private fun performMoveCursor(delta: Int): Boolean {
+        val target = findEditableTarget() ?: return false
+        val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText
+        val cur = if (showingHint) "" else (target.text?.toString() ?: "")
+        val rawEnd = target.textSelectionEnd
+        val pos = if (rawEnd in 0..cur.length) rawEnd else cur.length
+        val nextPos = (pos + delta).coerceIn(0, cur.length)
+        val selArgs = Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, nextPos)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, nextPos)
         }
-        return null
+        return target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
     }
 
     fun performKey(keycode: Int): Boolean {
         return when (keycode) {
             3 -> performGlobalAction(GLOBAL_ACTION_HOME)
             4 -> performGlobalAction(GLOBAL_ACTION_BACK)
+            21 -> performMoveCursor(-1)
+            22 -> performMoveCursor(1)
+            61 -> performText("\t") == null
             66 -> performEnter()
             67 -> performBackspace()
             187 -> performGlobalAction(GLOBAL_ACTION_RECENTS)

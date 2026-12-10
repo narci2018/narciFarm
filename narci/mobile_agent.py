@@ -75,6 +75,7 @@ class MobileSession:
 
         self._pending: dict[str, asyncio.Future] = {}
         self._subscribers: set[asyncio.Queue] = set()
+        self._send_lock = asyncio.Lock()
         self.codec_config: Optional[bytes] = None
         self._frame_times: deque[float] = deque(maxlen=120)
         self._stream_active = False
@@ -126,6 +127,10 @@ class MobileSession:
         recent = [t for t in self._frame_times if now - t <= 2.0]
         return len(recent) / 2.0
 
+    async def send_json(self, payload: dict) -> None:
+        async with self._send_lock:
+            await self.ws.send_json(payload)
+
     async def call(self, action: str, params: Optional[dict] = None, timeout: float = 15.0) -> dict:
         if self.closed:
             raise MobileAgentError(f"[{self.serial}] 伴侣 APK 会话已断开")
@@ -134,7 +139,7 @@ class MobileSession:
         fut: asyncio.Future = loop.create_future()
         self._pending[req_id] = fut
         try:
-            await self.ws.send_json({
+            await self.send_json({
                 "type": "cmd",
                 "id": req_id,
                 "action": action,
