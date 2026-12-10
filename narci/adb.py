@@ -16,6 +16,7 @@ from typing import Optional
 
 from .config import ADB_PATH
 from .events import bus
+from .ios_bridge import IosBridgeError, ios_hub
 from .mobile_agent import MobileAgentError, mobile_hub
 
 # 无控制台 exe 中 spawn 控制台子进程(adb)会弹出黑窗，必须加 CREATE_NO_WINDOW
@@ -30,6 +31,13 @@ async def _call_mobile(coro):
     try:
         return await coro
     except MobileAgentError as e:
+        raise AdbError(str(e)) from e
+
+
+async def _call_ios(coro):
+    try:
+        return await coro
+    except IosBridgeError as e:
         raise AdbError(str(e)) from e
 
 
@@ -119,14 +127,15 @@ def parse_devices_list(text: str) -> list[dict]:
 
 async def list_devices() -> list[dict]:
     mobile_devs = mobile_hub.list_devices()
+    ios_devs = ios_hub.list_devices()
     try:
         out = await _run_ok(["devices", "-l"], timeout=10)
         adb_devs = parse_devices_list(_decode_bytes(out))
     except AdbError:
-        if mobile_devs:
-            return mobile_devs
+        if mobile_devs or ios_devs:
+            return mobile_devs + ios_devs
         raise
-    return adb_devs + mobile_devs
+    return adb_devs + mobile_devs + ios_devs
 
 
 async def connect(serial: str) -> str:
@@ -442,6 +451,8 @@ _WM_RE = re.compile(r"(?:Physical|Override) size:\s*(\d+)x(\d+)")
 async def get_screen_size(serial: str) -> tuple[int, int]:
     if mobile_hub.is_mobile(serial):
         return await _call_mobile(mobile_hub.get_screen_size(serial))
+    if ios_hub.is_ios(serial):
+        return await _call_ios(ios_hub.get_screen_size(serial))
     out = await _run_ok(["shell", "wm", "size"], device=serial, timeout=10)
     text = out.decode("utf-8", "replace")
     sizes = _WM_RE.findall(text)
@@ -455,6 +466,8 @@ async def get_screen_size(serial: str) -> tuple[int, int]:
 async def get_build_info(serial: str) -> dict:
     if mobile_hub.is_mobile(serial):
         return await _call_mobile(mobile_hub.get_build_info(serial))
+    if ios_hub.is_ios(serial):
+        return await _call_ios(ios_hub.get_build_info(serial))
     rc, out, _ = await _run(
         ["shell", "getprop", "ro.build.version.release", "&", "getprop", "ro.build.version.sdk",
          "&", "getprop", "ro.product.model"],
@@ -478,6 +491,8 @@ async def get_build_info(serial: str) -> dict:
 async def get_battery(serial: str) -> dict:
     if mobile_hub.is_mobile(serial):
         return await _call_mobile(mobile_hub.get_battery(serial))
+    if ios_hub.is_ios(serial):
+        return await _call_ios(ios_hub.get_battery(serial))
     out = await _run_ok(["shell", "dumpsys", "battery"], device=serial, timeout=10)
     text = out.decode("utf-8", "replace")
     level = re.search(r"level:\s*(\d+)", text)
@@ -510,12 +525,18 @@ async def input_tap(serial: str, x: int, y: int) -> None:
     if mobile_hub.is_mobile(serial):
         await _call_mobile(mobile_hub.input_tap(serial, x, y))
         return
+    if ios_hub.is_ios(serial):
+        await _call_ios(ios_hub.input_tap(serial, x, y))
+        return
     await _run_ok(["shell", f"input tap {int(x)} {int(y)}"], device=serial, timeout=15)
 
 
 async def input_swipe(serial: str, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> None:
     if mobile_hub.is_mobile(serial):
         await _call_mobile(mobile_hub.input_swipe(serial, x1, y1, x2, y2, duration_ms))
+        return
+    if ios_hub.is_ios(serial):
+        await _call_ios(ios_hub.input_swipe(serial, x1, y1, x2, y2, duration_ms))
         return
     await _run_ok(
         ["shell", f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(duration_ms)}"],
@@ -527,12 +548,18 @@ async def input_text(serial: str, text: str) -> None:
     if mobile_hub.is_mobile(serial):
         await _call_mobile(mobile_hub.input_text(serial, text))
         return
+    if ios_hub.is_ios(serial):
+        await _call_ios(ios_hub.input_text(serial, text))
+        return
     await _run_ok(["shell", _escape_input_text(text)], device=serial, timeout=20)
 
 
 async def input_keyevent(serial: str, keycode: int) -> None:
     if mobile_hub.is_mobile(serial):
         await _call_mobile(mobile_hub.input_keyevent(serial, keycode))
+        return
+    if ios_hub.is_ios(serial):
+        await _call_ios(ios_hub.input_keyevent(serial, keycode))
         return
     await _run_ok(["shell", f"input keyevent {int(keycode)}"], device=serial, timeout=15)
 
@@ -547,12 +574,18 @@ async def launch_app(serial: str, package: str) -> None:
     if mobile_hub.is_mobile(serial):
         await _call_mobile(mobile_hub.launch_app(serial, package))
         return
+    if ios_hub.is_ios(serial):
+        await _call_ios(ios_hub.launch_app(serial, package))
+        return
     rc, out = await shell(serial, f"monkey -p {shlex.quote(package)} -c android.intent.category.LAUNCHER 1", timeout=25)
     if rc != 0 or "No activities found" in out or "Error" in out:
         await _run_ok(["shell", f"am start -n {shlex.quote(package)}"], device=serial, timeout=20)
 
 
 async def stop_app(serial: str, package: str) -> None:
+    if ios_hub.is_ios(serial):
+        await _call_ios(ios_hub.stop_app(serial, package))
+        return
     await _run_ok(["shell", f"am force-stop {shlex.quote(package)}"], device=serial, timeout=15)
 
 
@@ -600,6 +633,8 @@ async def ensure_awake(serial: str) -> Optional[str]:
     """
     if mobile_hub.is_mobile(serial):
         return await mobile_hub.ensure_awake(serial)
+    if ios_hub.is_ios(serial):
+        return await ios_hub.ensure_awake(serial)
     now = time.time()
     hit = _awake_cache.get(serial)
     awake = hit[1] if (hit and now - hit[0] < AWAKE_CHECK_TTL) else None
@@ -635,6 +670,8 @@ async def screenshot_bytes(serial: str, timeout: float = 20) -> bytes:
     """exec-out screencap -p 返回原始 PNG 字节。"""
     if mobile_hub.is_mobile(serial):
         return await _call_mobile(mobile_hub.screenshot_bytes(serial, timeout=timeout))
+    if ios_hub.is_ios(serial):
+        return await _call_ios(ios_hub.screenshot_bytes(serial, timeout=timeout))
     return await _run_ok(["exec-out", "screencap", "-p"], device=serial, timeout=timeout)
 
 
@@ -742,6 +779,8 @@ async def _dump_xml(serial: str, timeout: float = 25) -> Optional[ET.Element]:
     """执行 uiautomator dump 并返回解析后的 XML 根节点（失败返回 None）。"""
     if mobile_hub.is_mobile(serial):
         xml_text = await _call_mobile(mobile_hub.dump_xml(serial, timeout=timeout))
+    elif ios_hub.is_ios(serial):
+        xml_text = await _call_ios(ios_hub.dump_hierarchy_xml(serial))
     else:
         await _run_ok(["shell", "uiautomator", "dump", _UIDUMP_REMOTE], device=serial, timeout=timeout)
         _rc, xml_text = await shell(serial, f"cat {_UIDUMP_REMOTE}", timeout=15)
@@ -948,11 +987,16 @@ async def clear_app_data(serial: str, package: str) -> bool:
 
 async def lock_device(serial: str) -> None:
     """锁定屏幕。"""
+    if ios_hub.is_ios(serial):
+        await _call_ios(ios_hub.lock_device(serial))
+        return
     await _run_ok(["shell", "input keyevent 26"], device=serial, timeout=15)
 
 
 async def unlock_device(serial: str) -> bool:
     """唤醒并尝试滑动解锁（仅限无密码锁屏）。"""
+    if ios_hub.is_ios(serial):
+        return await _call_ios(ios_hub.unlock_device(serial))
     await wake_up(serial)
     await input_keyevent(serial, 82)
     return True
@@ -1010,6 +1054,8 @@ async def list_apps(serial: str) -> list[str]:
     """列出第三方应用包名（pm list packages -3）。"""
     if mobile_hub.is_mobile(serial):
         return await _call_mobile(mobile_hub.list_apps(serial))
+    if ios_hub.is_ios(serial):
+        return await _call_ios(ios_hub.list_apps(serial))
     out = await _run_ok(["shell", "pm", "list", "packages", "-3"], device=serial, timeout=30)
     return sorted(line.strip()[8:] for line in out.decode("utf-8", "replace").splitlines()
                   if line.strip().startswith("package:"))

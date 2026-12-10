@@ -21,6 +21,7 @@ from .config import (CAPTURES_DIR, DATA_DIR, DEVICE_REFRESH_INTERVAL, HOST,
                      MAX_FPS, MAX_SIZE, PORT, PUBLISH_TEMPLATES_DIR,
                      SNAPSHOT_INTERVAL, STATIC_DIR, UPLOADS_DIR, VIDEO_BITRATE)
 from .events import bus
+from .ios_bridge import detect_toolchains, discover_usb_devices, ios_hub
 from .mobile_agent import mobile_hub
 from .scrcpy_client import ScrcpyClient, ScrcpyClientError, ensure_jar_pushed, hub
 from .scrcpy_protocol import encode_set_clipboard, encode_set_display_power
@@ -107,7 +108,7 @@ async def refresh_devices() -> int:
         else:
             db.touch_device(serial)
         if d["state"] == "device":
-            if not mobile_hub.is_mobile(serial):
+            if not mobile_hub.is_mobile(serial) and not ios_hub.is_ios(serial):
                 asyncio.create_task(ensure_jar_pushed(serial))  # 预推送(幂等)，打开投屏即免 push
             if time.time() - _info_fetch_at.get(serial, 0) > 300:
                 try:
@@ -139,7 +140,7 @@ async def refresh_devices() -> int:
     # WiFi 设备自动重连: 注册表里的无线设备(序列号含 ":")掉线时每 60s 尝试一次
     for row in db.list_devices(include_disabled=False):
         serial = row["serial"]
-        if ":" not in serial or serial in online:
+        if ":" not in serial or serial in online or mobile_hub.is_mobile(serial) or ios_hub.is_ios(serial):
             continue
         if now - _wifi_retry_at.get(serial, 0) < 60:
             continue
@@ -178,11 +179,13 @@ async def _remove_device(serial: str) -> bool:
             mobile_hub.unregister(serial, sess)
             with suppress(Exception):
                 await sess.ws.close()
+    if ios_hub.is_ios(serial):
+        await ios_hub.remove(serial)
     client = hub.get(serial)
     if client is not None:
         with suppress(Exception):
             await client.stop("设备已移除")
-    if ":" in serial and not mobile_hub.is_mobile(serial):
+    if ":" in serial and not mobile_hub.is_mobile(serial) and not ios_hub.is_ios(serial):
         with suppress(Exception):
             await adb.disconnect(serial)
     for cache in (_wm_size_cache, _info_fetch_at, _wifi_retry_at, _usb_wifi_tried_at, _usb_wifi_map):
@@ -210,6 +213,8 @@ async def lifespan(app: FastAPI):
     if os.environ.get("NARCI_TEST_MODE"):
         bus.info("测试模式: 跳过后台循环")
     else:
+        with suppress(Exception):
+            await ios_hub.load_persisted()
         _background.append(asyncio.create_task(_discovery_loop()))
         _background.append(asyncio.create_task(scheduler.scheduler_loop()))
         _background.append(asyncio.create_task(_health_loop()))
@@ -228,6 +233,7 @@ async def lifespan(app: FastAPI):
     for t in _background:
         t.cancel()
     await hub.stop_all()
+    await ios_hub.close_all()
     bus.info("lifespan 关闭完成")
 
 
@@ -350,6 +356,83 @@ async def api_mobile_connect_info(request: Request):
 @app.post("/api/mobile/rotate_token")
 async def api_mobile_rotate_token():
     return {"ok": True, "token": mobile_hub.rotate_token()}
+
+
+@app.get("/api/ios/status")
+async def api_ios_status():
+    return {
+        "toolchains": detect_toolchains(),
+        "devices": [s.to_dict() for s in ios_hub.sessions()],
+    }
+
+
+@app.get("/api/ios/usb")
+async def api_ios_usb():
+    devs = await discover_usb_devices()
+    return {"toolchains": detect_toolchains(), "devices": devs}
+
+
+@app.post("/api/ios/usb_attach")
+async def api_ios_usb_attach(body: dict = None):
+    body = body or {}
+    udid = str(body.get("udid") or "").strip()
+    if not udid:
+        raise HTTPException(400, "缺少 iOS 设备 UDID")
+    start_wda = bool(body.get("start_wda", False))
+    try:
+        sess = await ios_hub.attach_usb(udid, start_wda=start_wda)
+    except Exception as e:
+        raise HTTPException(502, str(e))
+    return {"ok": True, "device": sess.to_dict()}
+
+
+@app.post("/api/ios/connect")
+async def api_ios_connect(body: dict = None):
+    body = body or {}
+    base_url = str(body.get("url") or body.get("base_url") or "").strip()
+    if not base_url:
+        raise HTTPException(400, "缺少 WDA / DeviceKit 服务地址")
+    protocol = str(body.get("protocol") or "auto").strip().lower()
+    if protocol not in ("auto", "wda", "devicekit"):
+        protocol = "auto"
+    mjpeg_url = str(body.get("mjpeg_url") or "").strip()
+    serial = str(body.get("serial") or "").strip()
+    try:
+        sess = await ios_hub.connect(
+            base_url,
+            protocol=protocol,
+            mjpeg_url=mjpeg_url,
+            serial=serial,
+            persist=True,
+        )
+    except Exception as e:
+        raise HTTPException(502, str(e))
+    return {"ok": True, "device": sess.to_dict()}
+
+
+@app.post("/api/ios/disconnect")
+async def api_ios_disconnect(body: dict = None):
+    body = body or {}
+    serial = str(body.get("serial") or "").strip()
+    if not serial:
+        raise HTTPException(400, "缺少设备序列号")
+    removed = await ios_hub.remove(serial)
+    if removed:
+        db.delete_device(serial)
+    return {"ok": removed, "serial": serial}
+
+
+@app.post("/api/ios/scan_lan")
+async def api_ios_scan_lan(body: dict = None):
+    body = body or {}
+    cidr_spec = str(body.get("cidr") or "auto").strip() or "auto"
+    local_ips = adb.get_local_ipv4s()
+    hosts = adb._expand_cidr_hosts(cidr_spec, max_hosts_per_net=512)
+    hosts = [h for h in hosts if h not in local_ips]
+    if not hosts:
+        return {"ok": True, "scanned": 0, "found": []}
+    found = await ios_hub.scan_lan(hosts, timeout=float(body.get("timeout", 1.0) or 1.0))
+    return {"ok": True, "scanned": len(hosts), "found": found}
 
 
 @app.websocket("/ws/mobile-agent")
@@ -1418,6 +1501,68 @@ async def ws_mirror(ws: WebSocket, serial: str):
                             await _input_action(serial, "text", {"text": str(data["text"])})
                         except Exception as e:  # noqa: BLE001
                             bus.error(f"[{serial}] 处理投屏指令 {act} 失败: {e}")
+        except WebSocketDisconnect:
+            pass
+        finally:
+            db.end_usage_session(usage_id)
+            await sess.unsubscribe(queue)
+            writer_task.cancel()
+        return
+    # iOS 设备 (WDA / DeviceKit-iOS): 订阅独立 MJPEG / 截图转换帧 (0x04)
+    if ios_hub.is_ios(serial):
+        sess = ios_hub.get(serial)
+        if sess is None:
+            await ws.send_json({"type": "error", "msg": "iOS 设备未在线"})
+            await ws.close()
+            db.end_usage_session(usage_id)
+            return
+        quality = ws.query_params.get("quality", "medium")
+        try:
+            queue = await sess.subscribe(quality)
+        except Exception as e:
+            bus.error(f"[{serial}] iOS 投屏启动失败: {e}")
+            with suppress(Exception):
+                await ws.send_json({"type": "error", "msg": str(e)})
+            await ws.close()
+            db.end_usage_session(usage_id)
+            return
+        send_lock = asyncio.Lock()
+        if sess.width:
+            await ws.send_json({"type": "session", "width": sess.width, "height": sess.height})
+        await ws.send_json({"type": "device", "name": sess.model, "fps": round(sess.fps(), 1)})
+        writer_task = asyncio.create_task(_mirror_writer(ws, queue, send_lock))
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg["type"] == "websocket.disconnect":
+                    break
+                text = msg.get("text")
+                if not text:
+                    continue
+                with suppress(json.JSONDecodeError):
+                    data = json.loads(text)
+                    act = data.get("action")
+                    if act == "stats":
+                        async with send_lock:
+                            await ws.send_json({
+                                "type": "stats",
+                                "fps": round(sess.fps(), 1),
+                                "frames": 0,
+                                "width": sess.width,
+                                "height": sess.height,
+                            })
+                    elif act in ("tap", "swipe", "text", "key"):
+                        try:
+                            _booking_guard(serial, user)
+                            await _input_action(serial, act, data)
+                        except Exception as e:  # noqa: BLE001
+                            bus.error(f"[{serial}] 处理 iOS 投屏指令 {act} 失败: {e}")
+                    elif act == "set_clipboard" and data.get("paste") and data.get("text"):
+                        try:
+                            _booking_guard(serial, user)
+                            await _input_action(serial, "text", {"text": str(data["text"])})
+                        except Exception as e:  # noqa: BLE001
+                            bus.error(f"[{serial}] 处理 iOS 投屏指令 {act} 失败: {e}")
         except WebSocketDisconnect:
             pass
         finally:

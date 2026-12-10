@@ -1050,7 +1050,7 @@ body.is-electron #btn-theme { display: none; }
 .btn-group-scan { display: inline-flex; align-items: center; }
 .btn-group-scan #btn-scan { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .btn-group-scan #btn-scan-opts { border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: none; width: 28px; }
-.lan-modal-panel { width: 560px; max-width: 94vw; padding: 0; overflow: hidden; }
+.lan-modal-panel { width: 640px; max-width: 96vw; padding: 0; overflow: hidden; }
 .lan-modal-head {
   display: flex; align-items: center; justify-content: space-between;
   padding: 14px 18px; border-bottom: 1px solid var(--border); background: var(--surface-1);
@@ -1070,7 +1070,7 @@ body.is-electron #btn-theme { display: none; }
 .lan-row { display: flex; align-items: center; gap: 8px; }
 .lan-row input { flex: 1; }
 .lan-tabs {
-  display: inline-grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
+  display: inline-grid; grid-template-columns: repeat(5, 1fr); gap: 4px;
   background: var(--surface-1); border: 1px solid var(--border);
   border-radius: var(--radius-md); padding: 3px; width: 100%;
 }
@@ -1100,6 +1100,19 @@ body.is-electron #btn-theme { display: none; }
   border-radius: 4px; font-family: var(--font-mono); font-size: 10px; font-weight: 600;
   background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(24,169,153,0.35);
   flex-shrink: 0;
+}
+.ios-badge {
+  display: inline-flex; align-items: center; padding: 1px 5px; margin-left: 4px;
+  border-radius: 4px; font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+  background: rgba(148,163,184,0.16); color: var(--ink); border: 1px solid rgba(148,163,184,0.38);
+  flex-shrink: 0;
+}
+.ios-dev-list { display: flex; flex-direction: column; gap: 6px; }
+.ios-dev-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 10px; border-radius: var(--radius-sm);
+  background: var(--surface-1); border: 1px solid var(--border);
+  font-size: 12px; color: var(--ink-muted);
 }
 
 .toasts {

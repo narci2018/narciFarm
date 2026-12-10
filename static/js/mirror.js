@@ -162,6 +162,8 @@ class Mirror {
     this._imeComposing = false;
     this._keyBuf = '';
     this._keyTimer = null;
+    this._jpegDecoding = false;
+    this._pendingJpeg = null;
     Mirror._latest = this;
   }
 
@@ -239,7 +241,8 @@ class Mirror {
     Diag.send('open', { mode: 'realtime' });
     // 立即标记连接开始，供后续的 sessionready 计算耗时用
     this._connectAt = performance.now();
-    if (!('VideoDecoder' in window)) {
+    const isIos = String(this.serial || '').startsWith('ios:');
+    if (!isIos && !('VideoDecoder' in window)) {
       this._startFallback('浏览器不支持 WebCodecs');
       return;
     }
@@ -320,6 +323,10 @@ class Mirror {
       this._configure(u8.subarray(1));
       return;
     }
+    if (t === 4) {                       // JPEG/MJPEG frame (iOS stream): [0x04][JPEG bytes]
+      this._onJpegFrame(u8.subarray(1));
+      return;
+    }
     if (t === 2) {                       // PCM16 audio frame: [0x02][sr u32][ch u8][PCM16 LE]
       this._onAudio(buf);
       return;
@@ -355,6 +362,43 @@ class Mirror {
         console.warn('[narci] 解码异常:', String(e), '| key=', key, 'pts=', pts, 'len=', payload.length);
       }
       this.dropped++;
+    }
+  }
+
+  async _onJpegFrame(jpegBytes) {
+    if (this.closed || !jpegBytes || !jpegBytes.byteLength) return;
+    if (this._jpegDecoding) {
+      this._pendingJpeg = jpegBytes;
+      this.dropped++;
+      return;
+    }
+    this._jpegDecoding = true;
+    try {
+      let cur = jpegBytes;
+      while (cur && !this.closed) {
+        const blob = new Blob([cur], { type: 'image/jpeg' });
+        const bmp = await createImageBitmap(blob);
+        if (this.closed) { bmp.close(); break; }
+        if (bmp.width !== this.canvas.width || bmp.height !== this.canvas.height) {
+          this.canvas.width = bmp.width;
+          this.canvas.height = bmp.height;
+          this.width = bmp.width;
+          this.height = bmp.height;
+        }
+        this.ctx.drawImage(bmp, 0, 0);
+        bmp.close();
+        this.frames++;
+        const now = performance.now();
+        this._fpsWin.push(now);
+        while (this._fpsWin.length && now - this._fpsWin[0] > 2000) this._fpsWin.shift();
+        this.fps = (this._fpsWin.length / 2).toFixed(1);
+        cur = this._pendingJpeg;
+        this._pendingJpeg = null;
+      }
+    } catch (e) {
+      this.dropped++;
+    } finally {
+      this._jpegDecoding = false;
     }
   }
 
@@ -714,7 +758,7 @@ class Mirror {
 
   /* 中文等非 ASCII 文本: 写入设备剪贴板并立即执行粘贴（需手机焦点在输入框、实时投屏模式） */
   pasteText(text) {
-    if (this.serial && this.serial.startsWith('apk:')) {
+    if (this.serial && (this.serial.startsWith('apk:') || this.serial.startsWith('ios:'))) {
       this.sendText(text);
       return true;
     }
@@ -761,6 +805,7 @@ class Mirror {
   close() {
     this.closed = true;
     this._gesture = null;
+    this._pendingJpeg = null;
     if (this._keyTimer) { clearTimeout(this._keyTimer); this._keyTimer = null; }
     if (this._inputAbort) { this._inputAbort.abort(); this._inputAbort = null; }
     if (this._imeEl && this._imeEl.parentNode) {

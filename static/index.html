@@ -1252,6 +1252,7 @@
         <button type="button" class="lan-tab" data-lantab="usb">USB 转 Wi-Fi</button>
         <button type="button" class="lan-tab" data-lantab="pair">Android 11+ 配对</button>
         <button type="button" class="lan-tab" data-lantab="apk">免 ADB 伴侣 APK</button>
+        <button type="button" class="lan-tab" data-lantab="ios">iOS 群控接入</button>
       </div>
 
       <div class="lan-pane" data-lanpane="scan">
@@ -1367,6 +1368,57 @@
           </div>
         </div>
         <div id="apk-connected-list" class="hint" style="margin-top:10px"></div>
+      </div>
+
+      <div class="lan-pane hidden" data-lanpane="ios">
+        <div class="hint">支持通过 <b>WebDriverAgent (WDA)</b> 或 <b>DeviceKit-iOS</b> 控制真机 iPhone / iPad，兼容 USB（<code>go-ios</code> / <code>tidevice</code> / <code>pymobiledevice3</code> / <code>iproxy</code>）与 Wi-Fi 隧道直连。</div>
+
+        <div class="lan-section" style="margin-top:10px">
+          <div class="field-label">本机 iOS USB 工具链状态</div>
+          <div id="ios-toolchain-chips" class="lan-chips"></div>
+        </div>
+
+        <div class="lan-section lan-divider" style="margin-top:10px">
+          <div class="field-label">USB 物理连接接入（自动分配 WDA/MJPEG 本地转发端口）</div>
+          <div class="lan-row">
+            <select id="ios-usb-select" style="flex:1"></select>
+            <button id="ios-usb-refresh" type="button" class="btn icon-only" title="刷新已插 USB 的 iOS 设备">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+            </button>
+          </div>
+          <div class="lan-row" style="margin-top:4px;justify-content:space-between">
+            <label class="chk">
+              <input type="checkbox" id="ios-usb-start-wda">
+              <span>自动拉起手机端 WDA（需提前签名安装 WDA Runner）</span>
+            </label>
+            <button id="ios-usb-attach" type="button" class="btn primary">USB 转发并接入</button>
+          </div>
+        </div>
+
+        <div class="lan-section lan-divider" style="margin-top:10px">
+          <div class="field-label">网络 / 转发端点直连（WDA 8100 / DeviceKit 12004）</div>
+          <div class="lan-pair-grid">
+            <div>
+              <label class="field-label" for="ios-proto-select">协议类型</label>
+              <select id="ios-proto-select">
+                <option value="auto">自动识别 (WDA / DeviceKit)</option>
+                <option value="wda">WebDriverAgent (WDA)</option>
+                <option value="devicekit">DeviceKit-iOS (JSON-RPC)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="ios-wda-url">控制服务地址 (URL)</label>
+              <input id="ios-wda-url" class="mono" value="http://127.0.0.1:8100" placeholder="http://127.0.0.1:8100 或 http://192.168.11.66:8100">
+            </div>
+          </div>
+          <div class="lan-row" style="margin-top:4px">
+            <input id="ios-mjpeg-url" class="mono" placeholder="MJPEG 流地址（可选，WDA 默认同主机 :9100，DeviceKit 默认 /mjpeg）">
+            <button id="ios-connect-go" type="button" class="btn primary">直连接入</button>
+            <button id="ios-scan-lan" type="button" class="btn" title="扫描当前局域网内在线的 WDA / DeviceKit 节点">扫描局域网 iOS</button>
+          </div>
+        </div>
+
+        <div id="ios-connected-list" class="ios-dev-list" style="margin-top:10px"></div>
       </div>
 
       <div id="lan-modal-result" class="result-box hidden"></div>

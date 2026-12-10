@@ -121,6 +121,18 @@
               li.appendChild(badge);
             }
           }
+          if (serial && serial.startsWith('ios:') && !li.querySelector('.ios-badge')) {
+            const badge = document.createElement('span');
+            badge.className = 'ios-badge';
+            badge.title = 'iOS WDA / DeviceKit 接入';
+            badge.textContent = 'iOS';
+            const anchor = li.querySelector('.dserial') || li.querySelector('.dmeta') || cb;
+            if (anchor && anchor.parentNode) {
+              anchor.parentNode.insertBefore(badge, anchor.nextSibling);
+            } else {
+              li.appendChild(badge);
+            }
+          }
           if (serial && !li.querySelector('.btn-del-dev')) {
             const delBtn = document.createElement('button');
             delBtn.type = 'button';
@@ -414,6 +426,7 @@
         { title: 'USB 一键转 Wi-Fi 无线调试', kind: '动作', search: 'usb wifi tcpip 无线', run: () => window.__openLanScanTab?.('usb') },
         { title: 'Android 11+ 无线调试配对码配对', kind: '动作', search: 'pair wireless 无线 配对', run: () => window.__openLanScanTab?.('pair') },
         { title: '免 ADB 伴侣 APK 扫码接入', kind: '动作', search: 'apk companion qr mobile 无障碍 免adb 小米 扫码', run: () => window.__openLanScanTab?.('apk') },
+        { title: 'iOS 设备群控接入 (WDA / DeviceKit / USB)', kind: '动作', search: 'ios iphone ipad wda devicekit apple 苹果', run: () => window.__openLanScanTab?.('ios') },
         { title: '清理离线与无效设备记录', kind: '动作', search: 'prune clean offline delete 清理 离线 移除', run: () => document.getElementById('fleet-prune-offline')?.click() },
         { title: '切换深色 / 浅白主题', kind: '动作', search: 'theme dark light 主题 浅白', run: () => document.getElementById('btn-theme')?.click() }
       );
@@ -607,12 +620,23 @@
     const apkQrBox = document.getElementById('apk-qr-box');
     const apkDlLink = document.getElementById('apk-download-link');
     const apkConnList = document.getElementById('apk-connected-list');
+    const iosToolchainChips = document.getElementById('ios-toolchain-chips');
+    const iosUsbSel = document.getElementById('ios-usb-select');
+    const iosUsbRefreshBtn = document.getElementById('ios-usb-refresh');
+    const iosUsbStartWdaChk = document.getElementById('ios-usb-start-wda');
+    const iosUsbAttachBtn = document.getElementById('ios-usb-attach');
+    const iosProtoSel = document.getElementById('ios-proto-select');
+    const iosWdaUrlInp = document.getElementById('ios-wda-url');
+    const iosMjpegUrlInp = document.getElementById('ios-mjpeg-url');
+    const iosConnectBtn = document.getElementById('ios-connect-go');
+    const iosScanLanBtn = document.getElementById('ios-scan-lan');
+    const iosConnList = document.getElementById('ios-connected-list');
     const resBox = document.getElementById('lan-modal-result');
     const scanBtn = document.getElementById('lan-scan-go');
     const directBtn = document.getElementById('lan-direct-go');
 
     function setLanTab(name) {
-      const target = name === 'usb' || name === 'pair' || name === 'apk' ? name : 'scan';
+      const target = (name === 'usb' || name === 'pair' || name === 'apk' || name === 'ios') ? name : 'scan';
       modal.querySelectorAll('.lan-tab[data-lantab]').forEach((btn) => {
         btn.classList.toggle('active', btn.dataset.lantab === target);
       });
@@ -723,6 +747,67 @@
             : '当前暂无在线 APK 设备节点';
         }
         renderApkQr();
+      } catch (_e) {}
+
+      await refreshIosTabData();
+    }
+
+    async function refreshIosTabData() {
+      try {
+        const [st, usb] = await Promise.all([
+          API.get('/api/ios/status').catch(() => null),
+          API.get('/api/ios/usb').catch(() => null),
+        ]);
+        const tc = (usb && usb.toolchains) || (st && st.toolchains) || {};
+        if (iosToolchainChips) {
+          const items = [
+            ['go-ios', !!tc.go_ios],
+            ['tidevice', !!tc.tidevice],
+            ['pymobiledevice3', !!tc.pymobiledevice3],
+            ['libimobiledevice', !!tc.libimobiledevice],
+          ];
+          iosToolchainChips.innerHTML = items.map(([label, ok]) => {
+            const stStyle = ok ? 'color:var(--accent);border-color:rgba(24,169,153,0.45);' : 'color:var(--ink-muted);opacity:0.75;';
+            return `<span class="lan-chip" style="cursor:default;${stStyle}">${label}: ${ok ? '可用' : '未安装'}</span>`;
+          }).join('');
+        }
+        const usbDevs = (usb && Array.isArray(usb.devices)) ? usb.devices : [];
+        if (iosUsbSel) {
+          iosUsbSel.innerHTML = usbDevs.length
+            ? usbDevs.map((d) => `<option value="${d.udid}">${d.name || d.model || 'iPhone'} · ${d.ios_version ? 'iOS ' + d.ios_version + ' · ' : ''}${d.udid.slice(0, 12)}</option>`).join('')
+            : '<option value="">未检测到 USB 连接的 iOS 设备（或缺少 go-ios/tidevice/pymobiledevice3）</option>';
+          iosUsbSel.disabled = usbDevs.length === 0;
+        }
+        if (iosUsbAttachBtn) iosUsbAttachBtn.disabled = usbDevs.length === 0;
+
+        const onlineIos = (st && Array.isArray(st.devices)) ? st.devices : [];
+        if (iosConnList) {
+          if (!onlineIos.length) {
+            iosConnList.innerHTML = '<div class="hint">当前暂无已接入的 iOS 设备</div>';
+          } else {
+            iosConnList.innerHTML = onlineIos.map((d) => (
+              `<div class="ios-dev-item">` +
+              `<span><strong style="color:var(--ink)">${d.model || 'iPhone'}</strong> (${d.serial}) · <span class="mono">${d.protocol || 'wda'}</span> · ${d.base_url}</span>` +
+              `<button type="button" class="btn small ios-disc-btn" data-serial="${d.serial}">断开</button>` +
+              `</div>`
+            )).join('');
+            iosConnList.querySelectorAll('.ios-disc-btn').forEach((btn) => {
+              btn.onclick = async () => {
+                const ser = btn.dataset.serial;
+                if (!ser) return;
+                btn.disabled = true;
+                try {
+                  await API.post('/api/ios/disconnect', { serial: ser });
+                  showResult(`已断开 iOS 设备: ${ser}`);
+                  if (typeof refreshDevices === 'function') refreshDevices(true);
+                  await refreshIosTabData();
+                } catch (e) {
+                  showResult(`断开失败: ${e.message || e}`);
+                }
+              };
+            });
+          }
+        }
       } catch (_e) {}
     }
 
@@ -927,6 +1012,76 @@
           showResult(`重置口令失败: ${e.message || e}`);
         } finally {
           apkRotateBtn.disabled = false;
+        }
+      };
+    }
+
+    if (iosUsbRefreshBtn) iosUsbRefreshBtn.onclick = refreshIosTabData;
+
+    if (iosUsbAttachBtn) {
+      iosUsbAttachBtn.onclick = async () => {
+        const udid = iosUsbSel ? iosUsbSel.value : '';
+        if (!udid) return;
+        iosUsbAttachBtn.disabled = true;
+        iosUsbAttachBtn.textContent = '转发接入中...';
+        try {
+          const startWda = !!(iosUsbStartWdaChk && iosUsbStartWdaChk.checked);
+          const r = await API.post('/api/ios/usb_attach', { udid, start_wda: startWda });
+          const dev = r.device || {};
+          showResult(`iOS USB 接入成功: ${dev.serial || udid} (${dev.model || 'iPhone'}, 协议=${dev.protocol || 'wda'})`);
+          if (typeof toast === 'function') toast(`iOS 设备已上线: ${dev.serial || udid}`, 'ok', 5000);
+          if (typeof refreshDevices === 'function') refreshDevices(true);
+          await refreshIosTabData();
+        } catch (e) {
+          showResult(`iOS USB 接入失败: ${e.message || e}`);
+        } finally {
+          iosUsbAttachBtn.disabled = false;
+          iosUsbAttachBtn.textContent = 'USB 转发并接入';
+        }
+      };
+    }
+
+    if (iosConnectBtn) {
+      iosConnectBtn.onclick = async () => {
+        const url = (iosWdaUrlInp ? iosWdaUrlInp.value : '').trim();
+        const protocol = (iosProtoSel ? iosProtoSel.value : 'auto').trim() || 'auto';
+        const mjpeg_url = (iosMjpegUrlInp ? iosMjpegUrlInp.value : '').trim();
+        if (!url) { showResult('请输入 WDA 或 DeviceKit 服务地址'); return; }
+        iosConnectBtn.disabled = true;
+        iosConnectBtn.textContent = '连接中...';
+        try {
+          const r = await API.post('/api/ios/connect', { url, protocol, mjpeg_url });
+          const dev = r.device || {};
+          showResult(`iOS 设备连接成功: ${dev.serial} (${dev.model || 'iPhone'}, 协议=${dev.protocol}, ${dev.width}x${dev.height})`);
+          if (typeof toast === 'function') toast(`iOS 设备已接入: ${dev.serial}`, 'ok', 5000);
+          if (typeof refreshDevices === 'function') refreshDevices(true);
+          await refreshIosTabData();
+        } catch (e) {
+          showResult(`iOS 直连失败: ${e.message || e}`);
+        } finally {
+          iosConnectBtn.disabled = false;
+          iosConnectBtn.textContent = '直连接入';
+        }
+      };
+    }
+
+    if (iosScanLanBtn) {
+      iosScanLanBtn.onclick = async () => {
+        const cidr = (cidrInp ? cidrInp.value : 'auto').trim() || 'auto';
+        iosScanLanBtn.disabled = true;
+        iosScanLanBtn.textContent = '扫描中...';
+        try {
+          const r = await API.post('/api/ios/scan_lan', { cidr });
+          const found = Array.isArray(r.found) ? r.found : [];
+          showResult(`已扫描局域网 ${r.scanned || 0} 个主机：发现 iOS 设备 ${found.length} 台 ${found.map((d) => d.serial).join(', ') || '(无)'}`);
+          if (typeof toast === 'function') toast(`iOS 局域网扫描完成：发现 ${found.length} 台`, found.length ? 'ok' : 'info', 5000);
+          if (found.length && typeof refreshDevices === 'function') refreshDevices(true);
+          await refreshIosTabData();
+        } catch (e) {
+          showResult(`扫描失败: ${e.message || e}`);
+        } finally {
+          iosScanLanBtn.disabled = false;
+          iosScanLanBtn.textContent = '扫描局域网 iOS';
         }
       };
     }

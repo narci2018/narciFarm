@@ -1,0 +1,1232 @@
+"""iOS 设备群控桥接模块（WebDriverAgent / DeviceKit-iOS / USB 隧道 & LAN 扫描）。
+
+参考与整合开源方案架构:
+- `shamanec/GADS` & `AppiumTestDistribution/appium-device-farm`: 跨平台 WDA 控制 + 独立 MJPEG 推流扇出
+- `tomaserben/phone-farm` & `annayal-consumerxai/prod-FARM-IOS-Core`: WDA 会话自动守护与逻辑点坐标对齐
+- `Derrors/iphone-control` & `phoneuse-official/phoneuse`: USB/Wi-Fi 发现与工具链探测（go-ios / pymobiledevice3 / tidevice / iproxy）
+- `mobile-next/devicekit-ios`: JSON-RPC 2.0 (`/rpc` + `/mjpeg` + `/health`)
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+from collections import deque
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+from PIL import Image
+
+from . import db
+from .config import BASE_DIR
+from .events import bus
+
+PREFIX = "ios:"
+
+QUALITY_PRESETS = {
+    "high": {"fps": 30, "quality": 70, "scale": 100},
+    "medium": {"fps": 24, "quality": 45, "scale": 75},
+    "low": {"fps": 15, "quality": 25, "scale": 50},
+}
+
+
+class IosBridgeError(RuntimeError):
+    """iOS 桥接通信或控制执行失败异常（由 adb 适配层转换为 AdbError）。"""
+
+
+def is_ios(serial: str) -> bool:
+    return str(serial or "").startswith(PREFIX)
+
+
+def normalize_serial(raw_id: str) -> str:
+    clean = str(raw_id or "").strip()
+    if clean.startswith(PREFIX):
+        return clean
+    if not clean:
+        clean = "device"
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", clean)
+    return f"{PREFIX}{safe}"
+
+
+def _default_mjpeg_url(base_url: str, protocol: str) -> str:
+    parsed = urllib.parse.urlsplit(base_url)
+    host = parsed.hostname or "127.0.0.1"
+    scheme = parsed.scheme or "http"
+    if protocol == "devicekit":
+        return f"{base_url.rstrip('/')}/mjpeg"
+    return f"{scheme}://{host}:9100"
+
+
+def _escape_xml(s: str) -> str:
+    return (
+        str(s or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&apos;")
+        .replace("\n", " ")
+        .replace("\r", " ")
+    )
+
+
+def _wda_xml_to_narci(raw_xml: str) -> str:
+    """将 WDA /source (XCUIElementType*) XML 转换为 narciFarm 统一 Android 风格层级 XML。"""
+    text = (raw_xml or "").strip()
+    if not text:
+        return ""
+    if "<hierarchy" in text and "<node" in text:
+        return text
+    try:
+        src_root = ET.fromstring(text)
+    except ET.ParseError:
+        return ""
+
+    out_lines = ["<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>", '<hierarchy rotation="0">']
+
+    def _visit(el: ET.Element, idx: int) -> None:
+        tag = el.tag.split("}")[-1]
+        cls = el.get("type") or tag or "XCUIElement"
+        label = el.get("label") or ""
+        name = el.get("name") or ""
+        val = el.get("value") or ""
+        node_text = label or val or name
+        enabled = str(el.get("enabled", "true")).lower() in ("1", "true", "yes")
+        visible = str(el.get("visible", "true")).lower() in ("1", "true", "yes")
+        accessible = str(el.get("accessible", "false")).lower() in ("1", "true", "yes")
+        focused = str(el.get("focused", el.get("hasKeyboardFocus", "false"))).lower() in ("1", "true", "yes")
+        clickable = (
+            "Button" in cls
+            or "Cell" in cls
+            or "Link" in cls
+            or "Switch" in cls
+            or "Tab" in cls
+            or "TextField" in cls
+            or "SearchField" in cls
+            or accessible
+        )
+        scrollable = "ScrollView" in cls or "Table" in cls or "CollectionView" in cls or "WebView" in cls
+
+        try:
+            x = int(round(float(el.get("x", 0))))
+            y = int(round(float(el.get("y", 0))))
+            w = int(round(float(el.get("width", 0))))
+            h = int(round(float(el.get("height", 0))))
+        except (TypeError, ValueError):
+            x = y = w = h = 0
+        bounds = f"[{x},{y}][{x + max(0, w)},{y + max(0, h)}]"
+
+        attrs = (
+            f'index="{idx}" text="{_escape_xml(node_text)}" '
+            f'resource-id="{_escape_xml(name)}" class="{_escape_xml(cls)}" '
+            f'package="ios" content-desc="{_escape_xml(label or name)}" '
+            f'clickable="{str(clickable).lower()}" enabled="{str(enabled and visible).lower()}" '
+            f'checked="false" selected="false" focused="{str(focused).lower()}" '
+            f'focusable="{str(clickable or focused).lower()}" scrollable="{str(scrollable).lower()}" '
+            f'long-clickable="false" password="{str("Secure" in cls).lower()}" bounds="{bounds}"'
+        )
+        children = list(el)
+        if not children:
+            out_lines.append(f"  <node {attrs} />")
+        else:
+            out_lines.append(f"  <node {attrs}>")
+            for ci, child in enumerate(children):
+                _visit(child, ci)
+            out_lines.append("  </node>")
+
+    _visit(src_root, 0)
+    out_lines.append("</hierarchy>")
+    return "\n".join(out_lines)
+
+
+def _devicekit_node_to_xml(node: Any) -> str:
+    """将 DeviceKit-iOS device.ui.hierarchy JSON 树转换为标准 XML。"""
+    if isinstance(node, str):
+        return _wda_xml_to_narci(node)
+    if not isinstance(node, dict):
+        return ""
+    out_lines = ["<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>", '<hierarchy rotation="0">']
+
+    def _visit(d: dict, idx: int) -> None:
+        cls = str(d.get("type") or d.get("role") or d.get("class") or "XCUIElement")
+        label = str(d.get("label") or d.get("title") or "")
+        ident = str(d.get("identifier") or d.get("name") or "")
+        val = str(d.get("value") or "")
+        node_text = label or val or ident
+        enabled = bool(d.get("enabled", True))
+        frame = d.get("frame") if isinstance(d.get("frame"), dict) else d
+        try:
+            x = int(round(float(frame.get("x", 0))))
+            y = int(round(float(frame.get("y", 0))))
+            w = int(round(float(frame.get("width", 0))))
+            h = int(round(float(frame.get("height", 0))))
+        except (TypeError, ValueError):
+            x = y = w = h = 0
+        bounds = f"[{x},{y}][{x + max(0, w)},{y + max(0, h)}]"
+        clickable = bool(d.get("clickable", "Button" in cls or "Field" in cls or "Cell" in cls or "Link" in cls))
+        scrollable = bool(d.get("scrollable", "Scroll" in cls or "Table" in cls or "Collection" in cls))
+        attrs = (
+            f'index="{idx}" text="{_escape_xml(node_text)}" '
+            f'resource-id="{_escape_xml(ident)}" class="{_escape_xml(cls)}" '
+            f'package="ios" content-desc="{_escape_xml(label or ident)}" '
+            f'clickable="{str(clickable).lower()}" enabled="{str(enabled).lower()}" '
+            f'checked="false" selected="false" focused="{str(bool(d.get("focused", False))).lower()}" '
+            f'focusable="{str(clickable).lower()}" scrollable="{str(scrollable).lower()}" '
+            f'long-clickable="false" password="{str("Secure" in cls).lower()}" bounds="{bounds}"'
+        )
+        children = d.get("children") or []
+        if not children:
+            out_lines.append(f"  <node {attrs} />")
+        else:
+            out_lines.append(f"  <node {attrs}>")
+            for ci, ch in enumerate(children):
+                if isinstance(ch, dict):
+                    _visit(ch, ci)
+            out_lines.append("  </node>")
+
+    _visit(node, 0)
+    out_lines.append("</hierarchy>")
+    return "\n".join(out_lines)
+
+
+def _encode_png_to_jpeg(png_bytes: bytes, quality: int = 50, scale: int = 75) -> bytes:
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        rgb = img.convert("RGB")
+        if 10 < scale < 100:
+            nw = max(160, int(rgb.width * scale / 100))
+            nh = max(160, int(rgb.height * scale / 100))
+            rgb = rgb.resize((nw, nh), Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=max(15, min(95, quality)))
+        return buf.getvalue()
+
+
+def _find_tool_binary(names: tuple[str, ...]) -> Optional[str]:
+    tools_ios = BASE_DIR / "tools" / "ios"
+    for name in names:
+        if tools_ios.is_dir():
+            cand = tools_ios / name
+            if cand.exists():
+                return str(cand)
+        hit = shutil.which(name)
+        if hit:
+            return hit
+    return None
+
+
+def _python_module_exists(mod: str) -> bool:
+    import importlib.util
+    return importlib.util.find_spec(mod) is not None
+
+
+def detect_toolchains() -> dict[str, Any]:
+    """探测本机可用的 iOS USB 通信与 WDA 启动工具链。"""
+    go_ios = _find_tool_binary(("ios.exe", "ios"))
+    idevice_id = _find_tool_binary(("idevice_id.exe", "idevice_id"))
+    ideviceinfo = _find_tool_binary(("ideviceinfo.exe", "ideviceinfo"))
+    iproxy = _find_tool_binary(("iproxy.exe", "iproxy"))
+    pymobiledevice3 = _python_module_exists("pymobiledevice3") or bool(_find_tool_binary(("pymobiledevice3.exe", "pymobiledevice3")))
+    tidevice = _python_module_exists("tidevice") or bool(_find_tool_binary(("tidevice.exe", "tidevice")))
+    return {
+        "go_ios": go_ios,
+        "pymobiledevice3": pymobiledevice3,
+        "tidevice": tidevice,
+        "libimobiledevice": bool(idevice_id and iproxy),
+        "idevice_id": idevice_id,
+        "ideviceinfo": ideviceinfo,
+        "iproxy": iproxy,
+    }
+
+
+def _find_free_port(start: int, used: set[int]) -> int:
+    port = start
+    while port < 65000:
+        if port not in used:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                try:
+                    s.bind(("127.0.0.1", port))
+                    return port
+                except OSError:
+                    pass
+        port += 1
+    raise IosBridgeError(f"无法分配空闲本地转发端口 (起始 {start})")
+
+
+async def _run_cli(cmd: list[str], timeout: float = 8.0) -> tuple[int, str, str]:
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **kwargs,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        return proc.returncode or 0, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+    except Exception as e:
+        return -1, "", str(e)
+
+
+async def discover_usb_devices() -> list[dict[str, Any]]:
+    """通过可用工具链探测通过 USB 连接的物理 iOS 设备。"""
+    tc = detect_toolchains()
+    devices: dict[str, dict[str, Any]] = {}
+
+    if tc["go_ios"]:
+        rc, out, _ = await _run_cli([tc["go_ios"], "list", "--details"])
+        if rc == 0 and out.strip():
+            try:
+                data = json.loads(out)
+                raw_list = data.get("deviceList", data) if isinstance(data, dict) else data
+                if isinstance(raw_list, list):
+                    for item in raw_list:
+                        if not isinstance(item, dict):
+                            continue
+                        udid = str(item.get("Udid") or item.get("udid") or "").strip()
+                        if not udid:
+                            continue
+                        devices[udid] = {
+                            "udid": udid,
+                            "name": str(item.get("DeviceName") or item.get("ProductType") or "iPhone"),
+                            "model": str(item.get("ProductType") or "iPhone"),
+                            "ios_version": str(item.get("ProductVersion") or ""),
+                            "source": "go-ios",
+                        }
+            except json.JSONDecodeError:
+                for line in out.splitlines():
+                    udid = line.strip()
+                    if udid and re.match(r"^[0-9A-Fa-f-]{16,45}$", udid):
+                        devices[udid] = {"udid": udid, "name": "iPhone", "model": "iPhone", "ios_version": "", "source": "go-ios"}
+
+    if not devices and tc["tidevice"]:
+        cmd = [sys.executable, "-m", "tidevice", "list", "--json"] if _python_module_exists("tidevice") else ["tidevice", "list", "--json"]
+        rc, out, _ = await _run_cli(cmd)
+        if rc == 0 and out.strip():
+            with contextlib.suppress(json.JSONDecodeError):
+                items = json.loads(out)
+                if isinstance(items, list):
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        udid = str(item.get("udid") or "").strip()
+                        if udid:
+                            devices[udid] = {
+                                "udid": udid,
+                                "name": str(item.get("name") or item.get("market_name") or "iPhone"),
+                                "model": str(item.get("market_name") or item.get("product_type") or "iPhone"),
+                                "ios_version": str(item.get("product_version") or ""),
+                                "source": "tidevice",
+                            }
+
+    if not devices and tc["pymobiledevice3"]:
+        cmd = [sys.executable, "-m", "pymobiledevice3", "usbmux", "list"] if _python_module_exists("pymobiledevice3") else ["pymobiledevice3", "usbmux", "list"]
+        rc, out, _ = await _run_cli(cmd)
+        if rc == 0 and out.strip():
+            with contextlib.suppress(json.JSONDecodeError):
+                items = json.loads(out)
+                if isinstance(items, list):
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        udid = str(item.get("Identifier") or item.get("UniqueDeviceID") or "").strip()
+                        if udid:
+                            devices[udid] = {
+                                "udid": udid,
+                                "name": str(item.get("DeviceName") or "iPhone"),
+                                "model": str(item.get("ProductType") or "iPhone"),
+                                "ios_version": str(item.get("ProductVersion") or ""),
+                                "source": "pymobiledevice3",
+                            }
+
+    if not devices and tc["idevice_id"]:
+        rc, out, _ = await _run_cli([tc["idevice_id"], "-l"])
+        if rc == 0:
+            for line in out.splitlines():
+                udid = line.strip()
+                if not udid:
+                    continue
+                devices[udid] = {"udid": udid, "name": "iPhone", "model": "iPhone", "ios_version": "", "source": "libimobiledevice"}
+
+    return list(devices.values())
+
+
+class IosSession:
+    """单台在线 iOS 设备的会话封装（支持 WDA 与 DeviceKit-iOS 双协议 + MJPEG 扇出）。"""
+
+    def __init__(
+        self,
+        serial: str,
+        base_url: str,
+        *,
+        protocol: str = "wda",
+        mjpeg_url: str = "",
+        udid: str = "",
+        model: str = "iPhone",
+        ios_version: str = "",
+        width: int = 390,
+        height: int = 844,
+        scale: int = 3,
+        bundle_id: str = "",
+    ) -> None:
+        self.serial = normalize_serial(serial)
+        self.base_url = base_url.rstrip("/")
+        self.protocol = protocol  # "wda" | "devicekit"
+        self.mjpeg_url = (mjpeg_url or _default_mjpeg_url(self.base_url, self.protocol)).rstrip("/")
+        self.udid = udid
+        self.model = model or "iPhone"
+        self.ios_version = ios_version
+        self.width = int(width or 390)
+        self.height = int(height or 844)
+        self.scale = int(scale or 3)
+        self.bundle_id = bundle_id
+
+        self.connected_at = time.time()
+        self.last_seen = self.connected_at
+        self.session_id: Optional[str] = None
+        self._session_lock = asyncio.Lock()
+        self._cmd_lock = asyncio.Lock()
+        self._rpc_id = 0
+
+        self._client = httpx.AsyncClient(base_url=self.base_url, timeout=15.0, trust_env=False)
+        self._subscribers: set[asyncio.Queue] = set()
+        self._stream_task: Optional[asyncio.Task] = None
+        self._stream_quality = "medium"
+        self._frame_times: deque[float] = deque(maxlen=120)
+        self._last_snap_bytes: Optional[bytes] = None
+        self._last_snap_at: float = 0.0
+        self._managed_procs: list[subprocess.Popen] = []
+        self._allocated_ports: set[int] = set()
+        self.closed = False
+
+    def meta_record(self) -> dict[str, Any]:
+        return {
+            "serial": self.serial,
+            "base_url": self.base_url,
+            "protocol": self.protocol,
+            "mjpeg_url": self.mjpeg_url,
+            "udid": self.udid,
+            "model": self.model,
+            "ios_version": self.ios_version,
+            "width": self.width,
+            "height": self.height,
+            "scale": self.scale,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        d = self.meta_record()
+        d.update({
+            "connected_at": self.connected_at,
+            "last_seen": self.last_seen,
+            "session_id": self.session_id,
+            "streaming": self._stream_task is not None and not self._stream_task.done(),
+        })
+        return d
+
+    def fps(self) -> float:
+        now = time.time()
+        recent = [t for t in self._frame_times if now - t <= 2.0]
+        return len(recent) / 2.0
+
+    # ---------- 底层 HTTP / WDA / DeviceKit RPC ----------
+
+    async def _http(self, method: str, path: str, json_body: Optional[dict] = None,
+                    timeout: float = 15.0) -> dict[str, Any]:
+        if self.closed:
+            raise IosBridgeError(f"[{self.serial}] iOS 会话已断开")
+        try:
+            resp = await self._client.request(method, path, json=json_body, timeout=timeout)
+        except httpx.HTTPError as e:
+            raise IosBridgeError(f"[{self.serial}] iOS 请求失败 ({method} {path}): {e}") from e
+        self.last_seen = time.time()
+        if resp.status_code >= 400:
+            raise IosBridgeError(f"[{self.serial}] iOS 服务返回 {resp.status_code} ({path}): {resp.text[:240]}")
+        try:
+            data = resp.json()
+            return data if isinstance(data, dict) else {"value": data}
+        except ValueError:
+            return {"raw": resp.text}
+
+    async def _rpc(self, method: str, params: Optional[dict] = None, timeout: float = 15.0) -> Any:
+        self._rpc_id += 1
+        body = {"jsonrpc": "2.0", "method": method, "params": params or {}, "id": self._rpc_id}
+        data = await self._http("POST", "/rpc", json_body=body, timeout=timeout)
+        if isinstance(data.get("error"), dict):
+            err = data["error"]
+            raise IosBridgeError(f"[{self.serial}] DeviceKit RPC 失败 ({method}): {err.get('message', err)}")
+        return data.get("result")
+
+    async def _ensure_wda_session(self, force_new: bool = False) -> str:
+        async with self._session_lock:
+            if self.session_id and not force_new:
+                return self.session_id
+            payload = {"capabilities": {"alwaysMatch": {}, "firstMatch": [{}]}}
+            data = await self._http("POST", "/session", json_body=payload, timeout=15.0)
+            sid = data.get("sessionId")
+            val = data.get("value")
+            if not sid and isinstance(val, dict):
+                sid = val.get("sessionId")
+            if not sid:
+                raise IosBridgeError(f"[{self.serial}] 创建 WDA 会话未返回 sessionId")
+            self.session_id = str(sid)
+            return self.session_id
+
+    async def _wda_session_req(self, method: str, suffix: str, json_body: Optional[dict] = None,
+                               timeout: float = 15.0) -> dict[str, Any]:
+        for attempt in range(2):
+            sid = await self._ensure_wda_session(force_new=(attempt == 1))
+            path = f"/session/{sid}{suffix}"
+            try:
+                return await self._http(method, path, json_body=json_body, timeout=timeout)
+            except IosBridgeError as e:
+                msg = str(e).lower()
+                if attempt == 0 and ("404" in msg or "invalid session" in msg or "session does not exist" in msg):
+                    self.session_id = None
+                    continue
+                raise
+        raise IosBridgeError(f"[{self.serial}] WDA 会话重试后仍失败")
+
+    # ---------- 初始化探测 ----------
+
+    async def probe(self) -> dict[str, Any]:
+        if self.protocol == "devicekit":
+            return await self._probe_devicekit()
+        try:
+            return await self._probe_wda()
+        except IosBridgeError as wda_err:
+            if self.protocol == "auto":
+                with contextlib.suppress(IosBridgeError):
+                    return await self._probe_devicekit()
+            raise wda_err
+
+    async def _probe_wda(self) -> dict[str, Any]:
+        status = await self._http("GET", "/status", timeout=6.0)
+        self.protocol = "wda"
+        val = status.get("value") if isinstance(status.get("value"), dict) else status
+        os_info = val.get("os") if isinstance(val.get("os"), dict) else {}
+        dev_info = val.get("device") if isinstance(val.get("device"), dict) else {}
+        if val.get("sessionId"):
+            self.session_id = str(val["sessionId"])
+        self.ios_version = str(os_info.get("version") or val.get("osVersion") or self.ios_version or "")
+        self.model = str(dev_info.get("name") or os_info.get("name") or val.get("model") or self.model or "iPhone")
+        self.udid = str(dev_info.get("udid") or val.get("udid") or self.udid or "")
+
+        if not self.mjpeg_url:
+            self.mjpeg_url = _default_mjpeg_url(self.base_url, "wda")
+
+        # 读取逻辑坐标尺寸 (point)，用于对齐 narciFarm 的百分比坐标映射
+        with contextlib.suppress(Exception):
+            await self.refresh_screen_info()
+        return self.to_dict()
+
+    async def _probe_devicekit(self) -> dict[str, Any]:
+        health = await self._http("GET", "/health", timeout=6.0)
+        self.protocol = "devicekit"
+        self.mjpeg_url = _default_mjpeg_url(self.base_url, "devicekit")
+        info = await self._rpc("device.info", {}, timeout=8.0)
+        if isinstance(info, dict):
+            self.model = str(info.get("name") or info.get("model") or health.get("device") or self.model or "iPhone")
+            self.ios_version = str(info.get("osVersion") or info.get("systemVersion") or self.ios_version or "")
+            self.udid = str(info.get("udid") or self.udid or "")
+            w = int(info.get("width") or info.get("screenWidth") or 0)
+            h = int(info.get("height") or info.get("screenHeight") or 0)
+            if w > 0 and h > 0:
+                self.width, self.height = w, h
+            if info.get("scale"):
+                self.scale = int(info["scale"])
+        return self.to_dict()
+
+    async def refresh_screen_info(self) -> tuple[int, int]:
+        if self.protocol == "devicekit":
+            info = await self._rpc("device.info", {}, timeout=8.0)
+            if isinstance(info, dict):
+                w = int(info.get("width") or info.get("screenWidth") or self.width or 390)
+                h = int(info.get("height") or info.get("screenHeight") or self.height or 844)
+                self.width, self.height = w, h
+            return self.width, self.height
+
+        sz = await self._wda_session_req("GET", "/window/size", timeout=8.0)
+        v = sz.get("value") if isinstance(sz.get("value"), dict) else sz
+        w = int(v.get("width") or 0)
+        h = int(v.get("height") or 0)
+        if w > 0 and h > 0:
+            self.width, self.height = w, h
+        with contextlib.suppress(Exception):
+            scr = await self._wda_session_req("GET", "/wda/screen", timeout=6.0)
+            sv = scr.get("value") if isinstance(scr.get("value"), dict) else scr
+            if sv.get("scale"):
+                self.scale = int(sv["scale"])
+        return self.width, self.height
+
+    # ---------- 设备信息 / 电量 / 唤醒 / 锁屏 ----------
+
+    async def get_build_info(self) -> dict[str, Any]:
+        return {
+            "android_version": f"iOS {self.ios_version}".strip() if self.ios_version else "iOS",
+            "sdk": 0,
+            "model": self.model,
+        }
+
+    async def get_battery(self) -> dict[str, Any]:
+        if self.protocol == "devicekit":
+            try:
+                info = await self._rpc("device.info", {}, timeout=6.0)
+                lvl = int(info.get("batteryLevel", -1)) if isinstance(info, dict) else -1
+                return {"level": lvl, "status": 0}
+            except Exception:
+                return {"level": -1, "status": 0}
+        try:
+            r = await self._wda_session_req("GET", "/wda/batteryInfo", timeout=6.0)
+            val = r.get("value") if isinstance(r.get("value"), dict) else r
+            raw_lvl = float(val.get("level", -1))
+            pct = int(round(raw_lvl * 100)) if 0.0 <= raw_lvl <= 1.0 else int(round(raw_lvl))
+            return {"level": max(-1, min(100, pct)), "status": int(val.get("state", 0) or 0)}
+        except Exception:
+            return {"level": -1, "status": 0}
+
+    async def ensure_awake(self) -> Optional[str]:
+        if self.protocol != "wda":
+            return None
+        try:
+            r = await self._http("GET", "/wda/locked", timeout=4.0)
+            if r.get("value") is True:
+                await self._http("POST", "/wda/unlock", json_body={}, timeout=6.0)
+                return f"[{self.serial}] iOS 锁屏已尝试唤醒"
+        except Exception:
+            pass
+        return None
+
+    async def lock_device(self) -> None:
+        if self.protocol == "devicekit":
+            await self._rpc("device.io.button", {"button": "lock"})
+            return
+        await self._http("POST", "/wda/lock", json_body={})
+
+    async def unlock_device(self) -> bool:
+        if self.protocol == "devicekit":
+            await self._rpc("device.io.button", {"button": "home"})
+            return True
+        await self._http("POST", "/wda/unlock", json_body={})
+        return True
+
+    # ---------- 触控 / 按键 / 输入 ----------
+
+    async def input_tap(self, x: int, y: int) -> None:
+        async with self._cmd_lock:
+            px, py = int(x), int(y)
+            if self.protocol == "devicekit":
+                await self._rpc("device.io.tap", {"x": px, "y": py})
+                return
+            try:
+                await self._wda_session_req("POST", "/actions", json_body={
+                    "actions": [{
+                        "type": "pointer",
+                        "id": "finger1",
+                        "parameters": {"pointerType": "touch"},
+                        "actions": [
+                            {"type": "pointerMove", "duration": 0, "x": px, "y": py},
+                            {"type": "pointerDown", "button": 0},
+                            {"type": "pause", "duration": 60},
+                            {"type": "pointerUp", "button": 0},
+                        ],
+                    }]
+                })
+            except IosBridgeError:
+                await self._wda_session_req("POST", "/wda/tap/0", json_body={"x": px, "y": py})
+
+    async def input_swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> None:
+        async with self._cmd_lock:
+            sx, sy, ex, ey = int(x1), int(y1), int(x2), int(y2)
+            dur = max(60, min(5000, int(duration_ms or 300)))
+            if self.protocol == "devicekit":
+                await self._rpc("device.io.swipe", {
+                    "x1": sx, "y1": sy, "x2": ex, "y2": ey, "duration": dur,
+                })
+                return
+            try:
+                await self._wda_session_req("POST", "/actions", json_body={
+                    "actions": [{
+                        "type": "pointer",
+                        "id": "finger1",
+                        "parameters": {"pointerType": "touch"},
+                        "actions": [
+                            {"type": "pointerMove", "duration": 0, "x": sx, "y": sy},
+                            {"type": "pointerDown", "button": 0},
+                            {"type": "pointerMove", "duration": dur, "x": ex, "y": ey},
+                            {"type": "pointerUp", "button": 0},
+                        ],
+                    }]
+                }, timeout=max(10.0, dur / 1000.0 + 5.0))
+            except IosBridgeError:
+                await self._wda_session_req("POST", "/wda/dragfromtoforduration", json_body={
+                    "fromX": sx, "fromY": sy, "toX": ex, "toY": ey, "duration": round(dur / 1000.0, 2),
+                })
+
+    async def input_text(self, text: str) -> None:
+        if not text:
+            return
+        async with self._cmd_lock:
+            if self.protocol == "devicekit":
+                await self._rpc("device.io.type", {"text": text})
+                return
+            try:
+                await self._wda_session_req("POST", "/wda/keys", json_body={"value": list(text)})
+            except IosBridgeError as e:
+                # 若 WDA keys 对特殊字符失败，写入系统剪贴板供粘贴兜底
+                b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+                await self._wda_session_req("POST", "/wda/setPasteboard", json_body={
+                    "content": b64, "contentType": "plaintext",
+                })
+                bus.warn(f"[{self.serial}] WDA keys 失败({e})，已写入 iOS 剪贴板待粘贴")
+
+    async def input_keyevent(self, keycode: int) -> None:
+        code = int(keycode)
+        if self.protocol == "devicekit":
+            btn_map = {3: "home", 24: "volumeUp", 25: "volumeDown", 26: "lock"}
+            if code in btn_map:
+                async with self._cmd_lock:
+                    await self._rpc("device.io.button", {"button": btn_map[code]})
+                return
+            if code == 66:
+                await self.input_text("\n")
+                return
+            if code == 67:
+                await self.input_text("\b")
+                return
+            if code == 61:
+                await self.input_text("\t")
+                return
+            if code == 4:
+                await self.input_swipe(4, max(120, self.height // 2), int(self.width * 0.78), max(120, self.height // 2), 260)
+                return
+            if code == 187:
+                await self.input_swipe(self.width // 2, max(100, self.height - 6), self.width // 2, int(self.height * 0.55), 320)
+                return
+            raise IosBridgeError(f"[{self.serial}] DeviceKit 暂不支持按键 {code}")
+
+        if code == 3:
+            async with self._cmd_lock:
+                try:
+                    await self._http("POST", "/wda/homescreen", json_body={})
+                except IosBridgeError:
+                    await self._wda_session_req("POST", "/wda/pressButton", json_body={"name": "home"})
+        elif code in (24, 25):
+            name = "volumeUp" if code == 24 else "volumeDown"
+            async with self._cmd_lock:
+                await self._wda_session_req("POST", "/wda/pressButton", json_body={"name": name})
+        elif code == 26:
+            await self.lock_device()
+        elif code == 224:
+            await self.unlock_device()
+        elif code == 66:
+            await self.input_text("\n")
+        elif code == 67:
+            await self.input_text("\b")
+        elif code == 61:
+            await self.input_text("\t")
+        elif code == 4:
+            # iOS 无物理 Back 键：从左边缘向右滑动模拟返回
+            await self.input_swipe(4, max(120, self.height // 2), int(self.width * 0.78), max(120, self.height // 2), 260)
+        elif code == 187:
+            # iOS 全面屏底部上滑停顿打开多任务切换器
+            await self.input_swipe(self.width // 2, max(100, self.height - 6), self.width // 2, int(self.height * 0.55), 320)
+        else:
+            raise IosBridgeError(f"[{self.serial}] iOS 暂不支持 Android 按键码 {code}")
+
+    # ---------- 应用管理 / 截图 / 控件树 ----------
+
+    async def launch_app(self, bundle_id: str) -> None:
+        async with self._cmd_lock:
+            if self.protocol == "devicekit":
+                await self._rpc("device.app.launch", {"bundleId": bundle_id})
+                return
+            await self._wda_session_req("POST", "/wda/apps/launch", json_body={"bundleId": bundle_id})
+
+    async def stop_app(self, bundle_id: str) -> None:
+        async with self._cmd_lock:
+            if self.protocol == "devicekit":
+                await self._rpc("device.app.terminate", {"bundleId": bundle_id})
+                return
+            await self._wda_session_req("POST", "/wda/apps/terminate", json_body={"bundleId": bundle_id})
+
+    async def list_apps(self) -> list[str]:
+        if self.protocol == "devicekit":
+            try:
+                res = await self._rpc("device.app.list", {}, timeout=10.0)
+                if isinstance(res, list):
+                    return sorted(str(x.get("bundleId") if isinstance(x, dict) else x) for x in res if x)
+            except Exception:
+                return []
+            return []
+        try:
+            r = await self._wda_session_req("GET", "/wda/apps/list", timeout=10.0)
+            val = r.get("value")
+            if isinstance(val, list):
+                out = []
+                for item in val:
+                    if isinstance(item, dict) and item.get("bundleId"):
+                        out.append(str(item["bundleId"]))
+                    elif isinstance(item, str) and item:
+                        out.append(item)
+                return sorted(set(out))
+        except Exception:
+            pass
+        return []
+
+    async def screenshot_bytes(self, timeout: float = 15.0) -> bytes:
+        now = time.time()
+        if self._stream_task and not self._stream_task.done() and self._last_snap_bytes and now - self._last_snap_at < 2.0:
+            return self._last_snap_bytes
+
+        if self.protocol == "devicekit":
+            res = await self._rpc("device.screenshot", {"format": "png"}, timeout=timeout)
+            b64 = res.get("data") if isinstance(res, dict) else str(res or "")
+            raw = base64.b64decode(b64)
+            self._last_snap_bytes, self._last_snap_at = raw, time.time()
+            return raw
+
+        r = await self._http("GET", "/screenshot", timeout=timeout)
+        b64 = str(r.get("value") or "")
+        if not b64:
+            r = await self._wda_session_req("GET", "/screenshot", timeout=timeout)
+            b64 = str(r.get("value") or "")
+        if not b64:
+            raise IosBridgeError(f"[{self.serial}] iOS 截图返回空数据")
+        raw = base64.b64decode(b64)
+        self._last_snap_bytes, self._last_snap_at = raw, time.time()
+        return raw
+
+    async def dump_hierarchy_xml(self) -> str:
+        if self.protocol == "devicekit":
+            res = await self._rpc("device.ui.hierarchy", {}, timeout=15.0)
+            return _devicekit_node_to_xml(res)
+        r = await self._http("GET", "/source", timeout=15.0)
+        raw = str(r.get("value") or r.get("raw") or "")
+        if not raw:
+            r = await self._wda_session_req("GET", "/source", timeout=15.0)
+            raw = str(r.get("value") or r.get("raw") or "")
+        return _wda_xml_to_narci(raw)
+
+    # ---------- 实时投屏 (MJPEG 扇出 + 截图降级兜底，二进制帧头 0x04) ----------
+
+    def _fanout_jpeg(self, jpeg_bytes: bytes) -> None:
+        if not jpeg_bytes:
+            return
+        self._frame_times.append(time.time())
+        pkt = ("bytes", b"\x04" + jpeg_bytes)
+        for q in list(self._subscribers):
+            if q.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    q.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                q.put_nowait(pkt)
+
+    async def _push_wda_stream_settings(self, quality: str) -> None:
+        if self.protocol != "wda":
+            return
+        preset = QUALITY_PRESETS.get(quality, QUALITY_PRESETS["medium"])
+        with contextlib.suppress(Exception):
+            await self._wda_session_req("POST", "/appium/settings", json_body={
+                "settings": {
+                    "mjpegServerFramerate": preset["fps"],
+                    "mjpegServerScreenshotQuality": preset["quality"],
+                    "mjpegScalingFactor": preset["scale"],
+                }
+            }, timeout=5.0)
+
+    async def _stream_mjpeg_once(self) -> bool:
+        """从 WDA:9100 或 DeviceKit:/mjpeg 读取 MJPEG 流并提取每帧 JPEG。"""
+        if not self.mjpeg_url:
+            return False
+        got_frame = False
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=None), trust_env=False) as client:
+            async with client.stream("GET", self.mjpeg_url) as resp:
+                if resp.status_code >= 400:
+                    return False
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes(chunk_size=16384):
+                    if self.closed or not self._subscribers:
+                        return got_frame
+                    buf.extend(chunk)
+                    while True:
+                        soi = buf.find(b"\xff\xd8")
+                        if soi < 0:
+                            if len(buf) > 65536:
+                                del buf[:-4]
+                            break
+                        if soi > 0:
+                            del buf[:soi]
+                        eoi = buf.find(b"\xff\xd9", 2)
+                        if eoi < 0:
+                            break
+                        frame = bytes(buf[:eoi + 2])
+                        del buf[:eoi + 2]
+                        got_frame = True
+                        self._fanout_jpeg(frame)
+        return got_frame
+
+    async def _stream_loop(self) -> None:
+        preset = QUALITY_PRESETS.get(self._stream_quality, QUALITY_PRESETS["medium"])
+        await self._push_wda_stream_settings(self._stream_quality)
+        mjpeg_failures = 0
+        while not self.closed and self._subscribers:
+            if mjpeg_failures < 2:
+                try:
+                    ok = await self._stream_mjpeg_once()
+                    if ok:
+                        mjpeg_failures = 0
+                        await asyncio.sleep(0.1)
+                        continue
+                    mjpeg_failures += 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    mjpeg_failures += 1
+            # 兜底: MJPEG 端口未通时轮询 /screenshot 并编码 JPEG 推送 0x04 帧
+            try:
+                png = await self.screenshot_bytes(timeout=8.0)
+                jpeg = _encode_png_to_jpeg(png, quality=preset["quality"], scale=preset["scale"])
+                self._fanout_jpeg(jpeg)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(0.5)
+                continue
+            await asyncio.sleep(max(0.08, 1.0 / max(4, min(12, preset["fps"] // 2))))
+
+    async def subscribe(self, quality: str = "medium") -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue(maxsize=3)
+        self._subscribers.add(q)
+        self._stream_quality = quality if quality in QUALITY_PRESETS else "medium"
+        if self._stream_task is None or self._stream_task.done():
+            self._stream_task = asyncio.create_task(self._stream_loop())
+        else:
+            await self._push_wda_stream_settings(self._stream_quality)
+        return q
+
+    async def unsubscribe(self, q: asyncio.Queue) -> None:
+        self._subscribers.discard(q)
+        if not self._subscribers and self._stream_task is not None:
+            self._stream_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._stream_task
+            self._stream_task = None
+
+    def attach_managed_process(self, proc: subprocess.Popen, ports: set[int]) -> None:
+        self._managed_procs.append(proc)
+        self._allocated_ports.update(ports)
+
+    async def close(self) -> None:
+        self.closed = True
+        if self._stream_task is not None:
+            self._stream_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._stream_task
+            self._stream_task = None
+        self._subscribers.clear()
+        for proc in self._managed_procs:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+        self._managed_procs.clear()
+        self._allocated_ports.clear()
+        with contextlib.suppress(Exception):
+            await self._client.aclose()
+
+
+class IosHub:
+    """所有已连接 iOS 设备的全局管理中心。"""
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, IosSession] = {}
+
+    @staticmethod
+    def is_ios(serial: str) -> bool:
+        return is_ios(serial)
+
+    def get(self, serial: str) -> Optional[IosSession]:
+        sess = self._sessions.get(serial)
+        return sess if sess and not sess.closed else None
+
+    def require(self, serial: str) -> IosSession:
+        sess = self.get(serial)
+        if sess is None:
+            raise IosBridgeError(f"[{serial}] iOS 设备不在线，请先在「iOS 群控接入」面板连接 WDA / DeviceKit")
+        return sess
+
+    def sessions(self) -> list[IosSession]:
+        return [s for s in self._sessions.values() if not s.closed]
+
+    def used_ports(self) -> set[int]:
+        out: set[int] = set()
+        for s in self.sessions():
+            out.update(s._allocated_ports)
+        return out
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "serial": s.serial,
+                "state": "device",
+                "model": s.model,
+                "product": s.protocol,
+                "device": "iphone",
+                "transport_id": "ios",
+            }
+            for s in self.sessions()
+        ]
+
+    def save_registry(self) -> None:
+        records = [s.meta_record() for s in self.sessions() if not s.udid]
+        db.set_setting("ios_devices_json", json.dumps(records, ensure_ascii=False))
+
+    async def load_persisted(self) -> int:
+        raw = db.get_setting("ios_devices_json", "").strip()
+        if not raw:
+            return 0
+        try:
+            items = json.loads(raw)
+        except json.JSONDecodeError:
+            return 0
+        if not isinstance(items, list):
+            return 0
+        restored = 0
+        for item in items:
+            if not isinstance(item, dict) or not item.get("base_url"):
+                continue
+            try:
+                await self.connect(
+                    str(item["base_url"]),
+                    protocol=str(item.get("protocol") or "auto"),
+                    mjpeg_url=str(item.get("mjpeg_url") or ""),
+                    serial=str(item.get("serial") or ""),
+                    persist=False,
+                )
+                restored += 1
+            except Exception as e:
+                bus.warn(f"恢复持久化 iOS 设备失败 ({item.get('base_url')}): {e}")
+        return restored
+
+    async def connect(
+        self,
+        base_url: str,
+        *,
+        protocol: str = "auto",
+        mjpeg_url: str = "",
+        serial: str = "",
+        udid: str = "",
+        model: str = "",
+        persist: bool = True,
+    ) -> IosSession:
+        url = base_url.strip().rstrip("/")
+        if not url.startswith(("http://", "https://")):
+            url = f"http://{url}"
+
+        tmp_id = serial.strip()
+        if not tmp_id:
+            if udid:
+                tmp_id = f"{PREFIX}{udid[:12]}"
+            else:
+                h = hashlib.sha1(url.encode("utf-8")).hexdigest()[:8]
+                parsed = urllib.parse.urlsplit(url)
+                host_part = re.sub(r"[^A-Za-z0-9._-]", "_", parsed.netloc or h)
+                tmp_id = f"{PREFIX}{host_part}"
+        tmp_id = normalize_serial(tmp_id)
+
+        sess = IosSession(
+            serial=tmp_id,
+            base_url=url,
+            protocol=protocol or "auto",
+            mjpeg_url=mjpeg_url.strip(),
+            udid=udid.strip(),
+            model=model.strip() or "iPhone",
+        )
+        try:
+            await sess.probe()
+        except Exception:
+            await sess.close()
+            raise
+
+        # 若探测到了稳定 UDID 且外部未指定 serial，可归一化 serial（保持同 UDID 幂等）
+        if not serial and sess.udid:
+            sess.serial = normalize_serial(f"{PREFIX}{sess.udid[:16]}")
+
+        old = self._sessions.get(sess.serial)
+        if old is not None:
+            await old.close()
+        self._sessions[sess.serial] = sess
+        db.upsert_device(
+            sess.serial,
+            model=sess.model,
+            android_version=f"iOS {sess.ios_version}".strip() if sess.ios_version else "iOS",
+            sdk=0,
+            width=sess.width,
+            height=sess.height,
+        )
+        if persist and not sess.udid:
+            self.save_registry()
+        bus.info(f"iOS 设备接入: {sess.serial} ({sess.model}, 协议={sess.protocol}, {sess.width}x{sess.height})")
+        return sess
+
+    async def attach_usb(self, udid: str, start_wda: bool = False) -> IosSession:
+        tc = detect_toolchains()
+        used = self.used_ports()
+        wda_port = _find_free_port(8100, used)
+        used.add(wda_port)
+        mjpeg_port = _find_free_port(9100, used)
+        used.add(mjpeg_port)
+
+        procs: list[subprocess.Popen] = []
+        kwargs: dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        try:
+            if tc["go_ios"]:
+                if start_wda:
+                    procs.append(subprocess.Popen([tc["go_ios"], "runwda", f"--udid={udid}"], **kwargs))
+                procs.append(subprocess.Popen([tc["go_ios"], "forward", f"--udid={udid}", str(wda_port), "8100"], **kwargs))
+                procs.append(subprocess.Popen([tc["go_ios"], "forward", f"--udid={udid}", str(mjpeg_port), "9100"], **kwargs))
+            elif tc["tidevice"]:
+                base_cmd = [sys.executable, "-m", "tidevice"] if _python_module_exists("tidevice") else ["tidevice"]
+                if start_wda:
+                    procs.append(subprocess.Popen(base_cmd + ["-u", udid, "wdaproxy", "-p", str(wda_port)], **kwargs))
+                else:
+                    procs.append(subprocess.Popen(base_cmd + ["-u", udid, "relay", str(wda_port), "8100"], **kwargs))
+                procs.append(subprocess.Popen(base_cmd + ["-u", udid, "relay", str(mjpeg_port), "9100"], **kwargs))
+            elif tc["pymobiledevice3"]:
+                base_cmd = [sys.executable, "-m", "pymobiledevice3"] if _python_module_exists("pymobiledevice3") else ["pymobiledevice3"]
+                procs.append(subprocess.Popen(base_cmd + ["usbmux", "forward", "--serial", udid, str(wda_port), "8100"], **kwargs))
+                procs.append(subprocess.Popen(base_cmd + ["usbmux", "forward", "--serial", udid, str(mjpeg_port), "9100"], **kwargs))
+            elif tc["iproxy"]:
+                procs.append(subprocess.Popen([tc["iproxy"], "-u", udid, str(wda_port), "8100"], **kwargs))
+                procs.append(subprocess.Popen([tc["iproxy"], "-u", udid, str(mjpeg_port), "9100"], **kwargs))
+            else:
+                raise IosBridgeError("未检测到 go-ios / tidevice / pymobiledevice3 / iproxy 工具，无法建立 USB 转发")
+
+            # 等待转发及 WDA 就绪
+            deadline = time.time() + (14.0 if start_wda else 5.0)
+            last_err: Optional[Exception] = None
+            while time.time() < deadline:
+                await asyncio.sleep(0.6)
+                try:
+                    sess = await self.connect(
+                        f"http://127.0.0.1:{wda_port}",
+                        protocol="wda",
+                        mjpeg_url=f"http://127.0.0.1:{mjpeg_port}",
+                        udid=udid,
+                        persist=False,
+                    )
+                    for p in procs:
+                        sess.attach_managed_process(p, {wda_port, mjpeg_port})
+                    return sess
+                except Exception as e:
+                    last_err = e
+            raise IosBridgeError(f"USB 转发已建立 (:{wda_port}/:{mjpeg_port}) 但 WDA 未就绪: {last_err}")
+        except Exception:
+            for p in procs:
+                with contextlib.suppress(Exception):
+                    p.terminate()
+            raise
+
+    async def scan_lan(self, hosts: list[str], timeout: float = 1.2) -> list[dict[str, Any]]:
+        """并发扫描局域网内的 WDA (:8100) 与 DeviceKit (:12004) 节点并自动接入。"""
+        sem = asyncio.Semaphore(64)
+        found: list[dict[str, Any]] = []
+
+        async def _probe_host(client: httpx.AsyncClient, ip: str) -> None:
+            async with sem:
+                for port, proto in ((8100, "wda"), (12004, "devicekit")):
+                    url = f"http://{ip}:{port}"
+                    path = "/status" if proto == "wda" else "/health"
+                    try:
+                        r = await client.get(f"{url}{path}", timeout=timeout)
+                        if r.status_code == 200:
+                            sess = await self.connect(url, protocol=proto, persist=True)
+                            found.append(sess.to_dict())
+                    except Exception:
+                        continue
+
+        async with httpx.AsyncClient(trust_env=False) as client:
+            await asyncio.gather(*[_probe_host(client, h) for h in hosts])
+        return found
+
+    async def remove(self, serial: str) -> bool:
+        sess = self._sessions.pop(serial, None)
+        if sess is None:
+            return False
+        await sess.close()
+        self.save_registry()
+        bus.info(f"iOS 设备已断开移除: {serial}")
+        return True
+
+    async def close_all(self) -> None:
+        for s in list(self._sessions.values()):
+            await s.close()
+        self._sessions.clear()
+
+    # ---------- 对外适配接口（对齐 MobileHub / adb.py） ----------
+
+    async def get_screen_size(self, serial: str) -> tuple[int, int]:
+        return await self.require(serial).refresh_screen_info()
+
+    async def get_build_info(self, serial: str) -> dict[str, Any]:
+        return await self.require(serial).get_build_info()
+
+    async def get_battery(self, serial: str) -> dict[str, Any]:
+        return await self.require(serial).get_battery()
+
+    async def ensure_awake(self, serial: str) -> Optional[str]:
+        return await self.require(serial).ensure_awake()
+
+    async def input_tap(self, serial: str, x: int, y: int) -> None:
+        await self.require(serial).input_tap(x, y)
+
+    async def input_swipe(self, serial: str, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> None:
+        await self.require(serial).input_swipe(x1, y1, x2, y2, duration_ms)
+
+    async def input_text(self, serial: str, text: str) -> None:
+        await self.require(serial).input_text(text)
+
+    async def input_keyevent(self, serial: str, keycode: int) -> None:
+        await self.require(serial).input_keyevent(keycode)
+
+    async def launch_app(self, serial: str, bundle_id: str) -> None:
+        await self.require(serial).launch_app(bundle_id)
+
+    async def stop_app(self, serial: str, bundle_id: str) -> None:
+        await self.require(serial).stop_app(bundle_id)
+
+    async def list_apps(self, serial: str) -> list[str]:
+        return await self.require(serial).list_apps()
+
+    async def screenshot_bytes(self, serial: str, timeout: float = 15.0) -> bytes:
+        return await self.require(serial).screenshot_bytes(timeout=timeout)
+
+    async def dump_hierarchy_xml(self, serial: str) -> str:
+        return await self.require(serial).dump_hierarchy_xml()
+
+    async def lock_device(self, serial: str) -> None:
+        await self.require(serial).lock_device()
+
+    async def unlock_device(self, serial: str) -> bool:
+        return await self.require(serial).unlock_device()
+
+
+ios_hub = IosHub()
