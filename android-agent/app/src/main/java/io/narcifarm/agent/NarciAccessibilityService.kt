@@ -297,20 +297,22 @@ class NarciAccessibilityService : AccessibilityService() {
                         if (hw != null) {
                             val sw = hw.copy(Bitmap.Config.ARGB_8888, false)
                             hw.recycle()
-                            val maxEdge = maxOf(sw.width, sw.height)
-                            val outBmp = if (maxEdge > 960) {
-                                val ratio = 960f / maxEdge.toFloat()
-                                val tw = (sw.width * ratio).toInt().coerceAtLeast(180)
-                                val th = (sw.height * ratio).toInt().coerceAtLeast(180)
-                                Bitmap.createScaledBitmap(sw, tw, th, true)
-                            } else {
-                                sw
+                            if (sw != null) {
+                                val maxEdge = maxOf(sw.width, sw.height)
+                                val outBmp = if (maxEdge > 960) {
+                                    val ratio = 960f / maxEdge.toFloat()
+                                    val tw = (sw.width * ratio).toInt().coerceAtLeast(180)
+                                    val th = (sw.height * ratio).toInt().coerceAtLeast(180)
+                                    Bitmap.createScaledBitmap(sw, tw, th, true)
+                                } else {
+                                    sw
+                                }
+                                if (outBmp !== sw) sw.recycle()
+                                val baos = ByteArrayOutputStream()
+                                outBmp.compress(Bitmap.CompressFormat.PNG, 85, baos)
+                                png = baos.toByteArray()
+                                outBmp.recycle()
                             }
-                            if (outBmp !== sw) sw.recycle()
-                            val baos = ByteArrayOutputStream()
-                            outBmp.compress(Bitmap.CompressFormat.PNG, 85, baos)
-                            png = baos.toByteArray()
-                            outBmp.recycle()
                         }
                         screenshot.hardwareBuffer.close()
                     } catch (_: Throwable) {
