@@ -2249,6 +2249,17 @@ class IosSignerManager:
                 _build_xctest_pass2_ipa(ipa, str(stage1_signed), stage2_ipa, xctest_prefixes)
                 install_ipa = str(stage2_ipa)
 
+            def _ok_result(dev_id: str) -> dict[str, Any]:
+                bus.info(f"WDA 免费签名安装成功 -> iPhone ({apple_udid}, id={dev_id})")
+                return {
+                    "ok": True,
+                    "udid": apple_udid,
+                    "device_id": dev_id,
+                    "ipa": ipa,
+                    "xctest_signed": bool(xctest_prefixes),
+                    "message": "WDA 已签名并安装到手机（含 .xctest 测试包）！请打开手机「设置 -> 通用 -> VPN与设备管理」信任证书，确认「开发者模式」已开启，即可点「USB 转发并接入」。",
+                }
+
             last_txt = ""
             for idx, cand_udid in enumerate(candidates):
                 cmd = [
@@ -2263,16 +2274,35 @@ class IosSignerManager:
 
                 rc, last_txt = await self._run_plume_cmd(cmd, timeout=180.0)
                 if rc == 0:
-                    bus.info(f"WDA 免费签名安装成功 -> iPhone ({apple_udid}, id={cand_udid})")
-                    return {
-                        "ok": True,
-                        "udid": apple_udid,
-                        "device_id": cand_udid,
-                        "ipa": ipa,
-                        "xctest_signed": bool(xctest_prefixes),
-                        "message": "WDA 已签名并安装到手机（含 .xctest 测试包）！请打开手机「设置 -> 通用 -> VPN与设备管理」信任证书，确认「开发者模式」已开启，即可点「USB 转发并接入」。",
-                    }
+                    return _ok_result(cand_udid)
+
                 low_cand = last_txt.lower()
+                # plumesign v2.7.3 on Windows 比对设备 UDID 时因连字符差异可能误判未注册并触发 Error 35：改为离线出包再通过 plumesign device 安装
+                if "already exists on this team" in low_cand or "developer api error 35" in low_cand:
+                    if stage_dir_obj is None:
+                        stage_dir_obj = tempfile.TemporaryDirectory(prefix="narci_wda_sign_")
+                    signed_out = Path(stage_dir_obj.name) / "final_signed.ipa"
+                    s_cmd = [
+                        plume, "sign",
+                        "-p", install_ipa,
+                        "--apple-id",
+                        "-o", str(signed_out),
+                    ]
+                    if custom_bundle_id.strip():
+                        s_cmd += ["--custom-identifier", custom_bundle_id.strip()]
+                    rc_s, txt_s = await self._run_plume_cmd(s_cmd, timeout=180.0)
+                    if rc_s != 0 or not signed_out.is_file():
+                        last_txt = txt_s
+                        break
+                    rc_i, txt_i = await self._run_plume_cmd(
+                        [plume, "device", "-u", cand_udid, "-i", str(signed_out)],
+                        timeout=180.0,
+                    )
+                    if rc_i == 0:
+                        return _ok_result(cand_udid)
+                    last_txt = txt_i
+                    break
+
                 if "device id" in low_cand and "not found" in low_cand and idx + 1 < len(candidates):
                     continue
                 break

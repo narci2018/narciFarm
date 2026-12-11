@@ -820,3 +820,85 @@ def test_fast_lockdown_info_and_timeout_error_hints(monkeypatch):
     )
     with pytest.raises(ios_bridge.IosBridgeError, match="读取 iPhone 设备信息失败"):
         asyncio.run(ios_hub.prepare_ios_device("00008101001869990283001E"))
+
+
+def test_sign_install_wda_error35_device_already_exists_fallback(tmp_path, monkeypatch, api):
+    import zipfile
+
+    tc, headers = api
+    ipa_path = tmp_path / "WebDriverAgentRunner.ipa"
+    with zipfile.ZipFile(ipa_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("Payload/WebDriverAgentRunner-Runner.app/Info.plist", b"<plist>OUTER</plist>")
+        zf.writestr("Payload/WebDriverAgentRunner-Runner.app/WebDriverAgentRunner-Runner", b"RUNNER_BIN")
+        zf.writestr("Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.xctest/WebDriverAgentRunner", b"XCTEST_RAW")
+        zf.writestr("Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.xctest/Info.plist", b"<plist>XCT</plist>")
+
+    monkeypatch.setattr(ios_bridge, "_find_tool_binary", lambda names: "plumesign.exe" if "plumesign" in names[0] else None)
+    monkeypatch.setattr(ios_bridge, "_find_ios_asset", lambda fn: str(ipa_path))
+    monkeypatch.setattr(
+        ios_bridge,
+        "_usbmuxd_list_devices_sync",
+        lambda timeout=2.5: [{"DeviceID": 2, "Properties": {"ConnectionType": "USB", "DeviceID": 2, "SerialNumber": "00008101001869990283001E"}}],
+    )
+
+    device_install_calls: list[list[str]] = []
+
+    class _Proc:
+        def __init__(self, out: bytes, rc: int = 0):
+            self._out = out
+            self.returncode = rc
+
+        async def communicate(self):
+            return self._out, b""
+
+        def kill(self):
+            self.returncode = -9
+
+    async def _fake_exec(*args, **kwargs):
+        sub = args[1] if len(args) > 1 else ""
+        if sub == "account" and len(args) > 2 and args[2] == "list":
+            return _Proc(b"[Apple] Dev test@icloud.com (selected)\n", 0)
+        if sub == "sign":
+            in_ipa = args[args.index("-p") + 1]
+            if "--register-and-install" in args:
+                # 模拟上游 Error 35：设备已存在于 Apple Team
+                return _Proc(
+                    b"Error: Developer API error 35 (HTTP Some(200)): A device with number '00008101-001869990283001E' already exists on this team.",
+                    1,
+                )
+            out_ipa = args[args.index("-o") + 1]
+            with zipfile.ZipFile(out_ipa, "w", zipfile.ZIP_DEFLATED) as outz:
+                with zipfile.ZipFile(in_ipa, "r") as inz:
+                    for item in inz.infolist():
+                        outz.writestr(item.filename, inz.read(item.filename))
+                if out_ipa.endswith("stage1_signed.ipa"):
+                    outz.writestr(
+                        "Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.framework/_CodeSignature/CodeResources",
+                        b"<plist>CR_P1</plist>",
+                    )
+                else:
+                    outz.writestr(
+                        "Payload/WebDriverAgentRunner-Runner.app/_CodeSignature/CodeResources",
+                        b"<plist>CR_FINAL</plist>",
+                    )
+            return _Proc(b"Signed ok\n", 0)
+        if sub == "device":
+            device_install_calls.append(list(args))
+            inst_ipa = args[args.index("-i") + 1]
+            with zipfile.ZipFile(inst_ipa, "r") as zf:
+                names = set(zf.namelist())
+                assert "Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.xctest/_CodeSignature/CodeResources" in names
+                assert "Payload/WebDriverAgentRunner-Runner.app/_CodeSignature/CodeResources" in names
+            return _Proc(b"Installed ok\n", 0)
+        return _Proc(b"", 0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    r = tc.post("/api/ios/sign_install_wda", json={"udid": "00008101001869990283001E"}, headers=headers)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["xctest_signed"] is True
+    assert body["device_id"] == "2"
+    assert len(device_install_calls) == 1
+    assert "-u" in device_install_calls[0] and device_install_calls[0][device_install_calls[0].index("-u") + 1] == "2"
