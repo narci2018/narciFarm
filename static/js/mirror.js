@@ -19,9 +19,12 @@ function ELAPSED_LOG(elapsed_ms) {
   const s = `${(elapsed_ms/1000).toFixed(2)}s`;
   const txt = document.getElementById('mm-inject-status');
   if (txt) {
-    const hasOld = txt.textContent.includes('加载耗时') || txt.textContent.includes('加载中');
-    txt.textContent = hasOld ? txt.textContent.replace(/加载[中耗时][^)]*\)/, '') : txt.textContent;
-    txt.textContent += `（加载耗时 ${s}）`;
+    const cur = txt.textContent || '';
+    if (cur === '就绪' || cur.includes('加载')) {
+      const hasOld = cur.includes('加载耗时') || cur.includes('加载中');
+      txt.textContent = hasOld ? (cur.replace(/（?加载[中耗时][^）)]*[）)]?/g, '').trim() || '就绪') : '就绪';
+      txt.textContent += `（加载耗时 ${s}）`;
+    }
   }
   console.log('[镜像加载耗时] ' + s);
 }

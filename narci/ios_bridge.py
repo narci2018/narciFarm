@@ -918,6 +918,14 @@ async def pair_usb_device(udid: str) -> dict[str, Any]:
     return {"ok": False, "udid": udid, "message": msg}
 
 
+def _is_wda_unsupported_error(err: Exception) -> bool:
+    """仅当 WDA 明确不支持 /actions 接口时返回 True；超时或传输断连不触发二次阻塞回退。"""
+    msg = str(err).lower()
+    if any(k in msg for k in ("readtimeout", "connecttimeout", "pooltimeout", "readerror", "connecterror", "remoteprotocolerror", "已断开", "进程已退出")):
+        return False
+    return any(k in msg for k in (" 400 ", " 404 ", " 405 ", " 501 ", "unknown command", "unimplemented", "unsupported"))
+
+
 class IosSession:
     """单台在线 iOS 设备的会话封装（支持 WDA 与 DeviceKit-iOS 双协议 + MJPEG 扇出）。"""
 
@@ -968,6 +976,8 @@ class IosSession:
         self._managed_procs: list[subprocess.Popen] = []
         self._allocated_ports: set[int] = set()
         self._temp_log_paths: list[str] = []
+        self._wda_proc: Optional[subprocess.Popen] = None
+        self._wda_actions_unsupported: bool = False
         self.closed = False
 
     def meta_record(self) -> dict[str, Any]:
@@ -1013,6 +1023,10 @@ class IosSession:
                     timeout: float = 15.0) -> dict[str, Any]:
         if self.closed:
             raise IosBridgeError(f"[{self.serial}] iOS 会话已断开")
+        if self._wda_proc is not None and self._wda_proc.poll() is not None:
+            raise IosBridgeError(
+                f"[{self.serial}] WDA 运行进程已退出(code={self._wda_proc.returncode})，请在「iOS 群控接入」重新接入"
+            )
         try:
             resp = await self._client.request(method, path, json=json_body, timeout=timeout)
         except httpx.HTTPError as e:
@@ -1077,7 +1091,10 @@ class IosSession:
                 return await self._http(method, path, json_body=json_body, timeout=timeout)
             except IosBridgeError as e:
                 msg = str(e).lower()
-                if attempt == 0 and ("404" in msg or "invalid session" in msg or "session does not exist" in msg):
+                if (
+                    attempt == 0
+                    and ("invalid session" in msg or "session does not exist" in msg or (" 404 " in msg and "unknown command" not in msg and "unimplemented" not in msg))
+                ):
                     self.session_id = None
                     continue
                 raise
@@ -1228,22 +1245,27 @@ class IosSession:
             if self.protocol == "devicekit":
                 await self._rpc("device.io.tap", {"x": px, "y": py})
                 return
-            try:
-                await self._wda_session_req("POST", "/actions", json_body={
-                    "actions": [{
-                        "type": "pointer",
-                        "id": "finger1",
-                        "parameters": {"pointerType": "touch"},
-                        "actions": [
-                            {"type": "pointerMove", "duration": 0, "x": px, "y": py},
-                            {"type": "pointerDown", "button": 0},
-                            {"type": "pause", "duration": 60},
-                            {"type": "pointerUp", "button": 0},
-                        ],
-                    }]
-                })
-            except IosBridgeError:
-                await self._wda_session_req("POST", "/wda/tap/0", json_body={"x": px, "y": py})
+            if not self._wda_actions_unsupported:
+                try:
+                    await self._wda_session_req("POST", "/actions", json_body={
+                        "actions": [{
+                            "type": "pointer",
+                            "id": "finger1",
+                            "parameters": {"pointerType": "touch"},
+                            "actions": [
+                                {"type": "pointerMove", "duration": 0, "x": px, "y": py},
+                                {"type": "pointerDown", "button": 0},
+                                {"type": "pause", "duration": 60},
+                                {"type": "pointerUp", "button": 0},
+                            ],
+                        }]
+                    }, timeout=8.0)
+                    return
+                except IosBridgeError as e:
+                    if not _is_wda_unsupported_error(e):
+                        raise
+                    self._wda_actions_unsupported = True
+            await self._wda_session_req("POST", "/wda/tap/0", json_body={"x": px, "y": py}, timeout=8.0)
 
     async def input_swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> None:
         async with self._cmd_lock:
@@ -1254,24 +1276,30 @@ class IosSession:
                     "x1": sx, "y1": sy, "x2": ex, "y2": ey, "duration": dur,
                 })
                 return
-            try:
-                await self._wda_session_req("POST", "/actions", json_body={
-                    "actions": [{
-                        "type": "pointer",
-                        "id": "finger1",
-                        "parameters": {"pointerType": "touch"},
-                        "actions": [
-                            {"type": "pointerMove", "duration": 0, "x": sx, "y": sy},
-                            {"type": "pointerDown", "button": 0},
-                            {"type": "pointerMove", "duration": dur, "x": ex, "y": ey},
-                            {"type": "pointerUp", "button": 0},
-                        ],
-                    }]
-                }, timeout=max(10.0, dur / 1000.0 + 5.0))
-            except IosBridgeError:
-                await self._wda_session_req("POST", "/wda/dragfromtoforduration", json_body={
-                    "fromX": sx, "fromY": sy, "toX": ex, "toY": ey, "duration": round(dur / 1000.0, 2),
-                })
+            swipe_timeout = max(8.0, dur / 1000.0 + 4.0)
+            if not self._wda_actions_unsupported:
+                try:
+                    await self._wda_session_req("POST", "/actions", json_body={
+                        "actions": [{
+                            "type": "pointer",
+                            "id": "finger1",
+                            "parameters": {"pointerType": "touch"},
+                            "actions": [
+                                {"type": "pointerMove", "duration": 0, "x": sx, "y": sy},
+                                {"type": "pointerDown", "button": 0},
+                                {"type": "pointerMove", "duration": dur, "x": ex, "y": ey},
+                                {"type": "pointerUp", "button": 0},
+                            ],
+                        }]
+                    }, timeout=swipe_timeout)
+                    return
+                except IosBridgeError as e:
+                    if not _is_wda_unsupported_error(e):
+                        raise
+                    self._wda_actions_unsupported = True
+            await self._wda_session_req("POST", "/wda/dragfromtoforduration", json_body={
+                "fromX": sx, "fromY": sy, "toX": ex, "toY": ey, "duration": round(dur / 1000.0, 2),
+            }, timeout=swipe_timeout)
 
     async def input_text(self, text: str) -> None:
         if not text:
@@ -1384,10 +1412,44 @@ class IosSession:
             pass
         return []
 
+    async def _grab_mjpeg_frame(self, timeout: float = 3.5) -> Optional[bytes]:
+        """从 MJPEG 端口瞬时抓取一帧 JPEG，避免总览刷新或脚本截图触发 WDA /screenshot 20s 死锁。"""
+        if not self.mjpeg_url or self.closed:
+            return None
+
+        async def _read_one() -> Optional[bytes]:
+            t = max(1.0, float(timeout))
+            async with httpx.AsyncClient(timeout=httpx.Timeout(min(t, 4.0), read=t), trust_env=False) as client:
+                async with client.stream("GET", self.mjpeg_url) as resp:
+                    if resp.status_code >= 400:
+                        return None
+                    buf = bytearray()
+                    async for chunk in resp.aiter_bytes(chunk_size=16384):
+                        if self.closed:
+                            return None
+                        buf.extend(chunk)
+                        soi = buf.find(b"\xff\xd8")
+                        if soi < 0:
+                            if len(buf) > 65536:
+                                del buf[:-4]
+                            continue
+                        if soi > 0:
+                            del buf[:soi]
+                        eoi = buf.find(b"\xff\xd9", 2)
+                        if eoi >= 0:
+                            return bytes(buf[:eoi + 2])
+            return None
+
+        try:
+            return await asyncio.wait_for(_read_one(), timeout=max(1.2, float(timeout)))
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            raise
+        except Exception:
+            return None
+
     async def screenshot_bytes(self, timeout: float = 15.0, use_stream_cache: bool = True) -> bytes:
         now = time.time()
-        streaming = self._stream_task is not None and not self._stream_task.done()
-        if use_stream_cache and streaming and self._last_jpeg_bytes and now - self._last_jpeg_at < 3.0:
+        if use_stream_cache and self._last_jpeg_bytes and now - self._last_jpeg_at < 3.0:
             if self._last_snap_bytes and self._last_snap_at >= self._last_jpeg_at:
                 return self._last_snap_bytes
             with contextlib.suppress(Exception):
@@ -1399,11 +1461,22 @@ class IosSession:
             now2 = time.time()
             if use_stream_cache and self._last_snap_bytes and now2 - self._last_snap_at < 1.5:
                 return self._last_snap_bytes
-            if use_stream_cache and streaming and self._last_jpeg_bytes and now2 - self._last_jpeg_at < 3.0:
+            if use_stream_cache and self._last_jpeg_bytes and now2 - self._last_jpeg_at < 3.0:
                 with contextlib.suppress(Exception):
                     png = _jpeg_to_png(self._last_jpeg_bytes)
                     self._last_snap_bytes, self._last_snap_at = png, time.time()
                     return png
+
+            # 非实时投屏阶段（如总览定时缩略图）优先从 MJPEG :9100 抓 1 帧，完全绕开 WDA /screenshot 阻塞
+            if use_stream_cache and self.mjpeg_url:
+                jpeg = await self._grab_mjpeg_frame(timeout=min(float(timeout), 3.5))
+                if jpeg:
+                    with contextlib.suppress(Exception):
+                        png = _jpeg_to_png(jpeg)
+                        ts = time.time()
+                        self._last_jpeg_bytes, self._last_jpeg_at = jpeg, ts
+                        self._last_snap_bytes, self._last_snap_at = png, ts
+                        return png
 
             if self.protocol == "devicekit":
                 res = await self._rpc("device.screenshot", {"format": "png"}, timeout=timeout)
@@ -1412,11 +1485,17 @@ class IosSession:
                 self._last_snap_bytes, self._last_snap_at = raw, time.time()
                 return raw
 
-            r = await self._http("GET", "/screenshot", timeout=timeout)
-            b64 = str(r.get("value") or "")
-            if not b64:
-                r = await self._wda_session_req("GET", "/screenshot", timeout=timeout)
+            http_timeout = min(float(timeout), 8.0) if use_stream_cache else float(timeout)
+            try:
+                r = await self._http("GET", "/screenshot", timeout=http_timeout)
                 b64 = str(r.get("value") or "")
+                if not b64:
+                    r = await self._wda_session_req("GET", "/screenshot", timeout=http_timeout)
+                    b64 = str(r.get("value") or "")
+            except IosBridgeError:
+                if use_stream_cache and self._last_snap_bytes and (time.time() - self._last_snap_at < 30.0):
+                    return self._last_snap_bytes
+                raise
             if not b64:
                 raise IosBridgeError(f"[{self.serial}] iOS 截图返回空数据")
             raw = base64.b64decode(b64)
@@ -1497,7 +1576,7 @@ class IosSession:
         mjpeg_failures = 0
         while not self.closed and self._subscribers:
             preset = QUALITY_PRESETS.get(self._stream_quality, QUALITY_PRESETS["medium"])
-            if mjpeg_failures < 2:
+            if self.mjpeg_url:
                 try:
                     ok = await self._stream_mjpeg_once()
                     if ok:
@@ -1509,9 +1588,13 @@ class IosSession:
                     raise
                 except Exception:
                     mjpeg_failures += 1
-            # 兜底: MJPEG 端口未通时轮询 /screenshot 并编码 JPEG 推送 0x04 帧
+                # MJPEG 偶发断连时仅间隔重试 /screenshot 兜底一帧，并保持重连 :9100，避免死磕 /screenshot 阻塞 WDA
+                if mjpeg_failures % 4 != 3:
+                    await asyncio.sleep(min(1.5, 0.25 * mjpeg_failures))
+                    continue
+            # 兜底: 无 MJPEG 端口或连续重连失败时抓取单帧 /screenshot 并编码 JPEG 推送 0x04
             try:
-                png = await self.screenshot_bytes(timeout=8.0, use_stream_cache=False)
+                png = await self.screenshot_bytes(timeout=5.0, use_stream_cache=False)
                 jpeg = _encode_png_to_jpeg(png, quality=preset["quality"], scale=preset["scale"])
                 self._fanout_jpeg(jpeg)
             except asyncio.CancelledError:
@@ -1930,6 +2013,7 @@ class IosHub:
                         persist=False,
                     )
                     log_paths = [wda_log_path] if wda_log_path else []
+                    sess._wda_proc = wda_proc
                     for p in procs:
                         sess.attach_managed_process(p, {wda_port, mjpeg_port}, log_paths=log_paths)
                         log_paths = []

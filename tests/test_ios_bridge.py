@@ -992,3 +992,104 @@ def test_ios_stream_stability_quality_and_screenshot_cache(api, monkeypatch):
     finally:
         for s in list(ios_hub.sessions()):
             tc.post("/api/ios/disconnect", json={"serial": s.serial}, headers=headers)
+
+
+def test_ios_overview_screenshot_prefers_mjpeg_and_no_double_timeout_on_tap(api, monkeypatch):
+    tc, headers = api
+    counts = {"screenshot": 0, "mjpeg": 0, "actions": 0, "tap0": 0}
+    mode = {"tap_timeout": False, "actions_404": False}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/status":
+            return httpx.Response(200, json={
+                "value": {"state": "success", "sessionId": "wda-res-1", "os": {"name": "iOS", "version": "18.7"}, "device": {"name": "iPhone 12"}}
+            })
+        if path == "/session" and request.method == "POST":
+            return httpx.Response(200, json={"sessionId": "wda-res-2", "value": {"sessionId": "wda-res-2"}})
+        if path.endswith("/appium/settings"):
+            return httpx.Response(200, json={"value": None})
+        if path.endswith("/window/size"):
+            return httpx.Response(200, json={"value": {"width": 390, "height": 844}})
+        if path.endswith("/wda/screen"):
+            return httpx.Response(200, json={"value": {"scale": 3}})
+        if path == "/screenshot":
+            counts["screenshot"] += 1
+            return httpx.Response(500, json={"value": {"error": "unable to capture screen"}})
+        if path.endswith("/actions"):
+            counts["actions"] += 1
+            if mode["tap_timeout"]:
+                raise httpx.ReadTimeout("timed out", request=request)
+            if mode["actions_404"]:
+                return httpx.Response(404, json={"value": {"error": "unknown command"}})
+            return httpx.Response(200, json={"value": None})
+        if path.endswith("/wda/tap/0"):
+            counts["tap0"] += 1
+            return httpx.Response(200, json={"value": None})
+        if str(request.url).endswith(":9100") or str(request.url).endswith(":9100/"):
+            counts["mjpeg"] += 1
+            import io as _io
+            from PIL import Image as _Image
+            buf = _io.BytesIO()
+            _Image.new("RGB", (4, 4), (0, 200, 100)).save(buf, format="JPEG")
+            boundary = b"--BoundaryString\r\nContent-Type: image/jpeg\r\n\r\n" + buf.getvalue() + b"\r\n"
+            return httpx.Response(200, content=boundary, headers={"Content-Type": "multipart/x-mixed-replace; boundary=BoundaryString"})
+        return httpx.Response(404, json={"error": f"unhandled {path}"})
+
+    transport = httpx.MockTransport(_handler)
+    RealAsyncClient = httpx.AsyncClient
+    orig_init = IosSession.__init__
+
+    def patched_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        self._client = RealAsyncClient(base_url=self.base_url, transport=transport, timeout=15.0)
+
+    monkeypatch.setattr(IosSession, "__init__", patched_init)
+    monkeypatch.setattr("narci.ios_bridge.httpx.AsyncClient", lambda **kw: RealAsyncClient(transport=transport, **kw))
+
+    try:
+        conn = tc.post("/api/ios/connect", json={"url": "http://192.168.11.99:8100", "protocol": "wda"}, headers=headers)
+        assert conn.status_code == 200
+        serial = conn.json()["device"]["serial"]
+
+        # 1. 未开启实时投屏时，总览 screenshot.png 也从 :9100 MJPEG 抓帧，绝不触发 WDA /screenshot
+        png_r = tc.get(f"/api/devices/{serial}/screenshot.png", headers=headers)
+        assert png_r.status_code == 200 and png_r.content.startswith(b"\x89PNG")
+        assert counts["mjpeg"] == 1
+        assert counts["screenshot"] == 0
+
+        # 2. /actions ReadTimeout 时不再二次死等 /wda/tap/0
+        mode["tap_timeout"] = True
+        tap_fail = tc.post(f"/api/devices/{serial}/input", json={"action": "tap", "params": {"x_pct": 0.5, "y_pct": 0.5}}, headers=headers)
+        assert tap_fail.status_code == 200 and tap_fail.json()["ok"] is False
+        assert counts["actions"] == 1
+        assert counts["tap0"] == 0
+
+        # 3. 当 /actions 明确返回 404 unknown command 时才回退 /wda/tap/0 并记住不再打 /actions
+        mode["tap_timeout"] = False
+        mode["actions_404"] = True
+        tap_ok1 = tc.post(f"/api/devices/{serial}/input", json={"action": "tap", "params": {"x_pct": 0.5, "y_pct": 0.5}}, headers=headers)
+        assert tap_ok1.status_code == 200 and tap_ok1.json()["ok"] is True
+        assert counts["tap0"] == 1
+        assert counts["actions"] == 2
+        tap_ok2 = tc.post(f"/api/devices/{serial}/input", json={"action": "tap", "params": {"x_pct": 0.5, "y_pct": 0.5}}, headers=headers)
+        assert tap_ok2.status_code == 200 and tap_ok2.json()["ok"] is True
+        assert counts["actions"] == 2
+        assert counts["tap0"] == 2
+
+        # 4. 当托管 runwda 子进程意外退出时给出明确提示
+        class _DeadProc:
+            returncode = 1
+
+            def poll(self):
+                return 1
+
+        sess = ios_hub.get(serial)
+        assert sess is not None
+        sess._wda_proc = _DeadProc()
+        dead_r = tc.post(f"/api/devices/{serial}/input", json={"action": "tap", "params": {"x_pct": 0.5, "y_pct": 0.5}}, headers=headers)
+        assert dead_r.status_code == 200 and dead_r.json()["ok"] is False
+        assert "WDA 运行进程已退出" in dead_r.json()["error"]
+    finally:
+        for s in list(ios_hub.sessions()):
+            tc.post("/api/ios/disconnect", json={"serial": s.serial}, headers=headers)

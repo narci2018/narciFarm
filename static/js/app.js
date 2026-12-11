@@ -989,6 +989,13 @@ function openMirror(serial, opts = {}) {
   $('mm-inject-status').className = 'hint';
   const canvas = $('mm-canvas');
   const recInd = $('mm-record-ind');
+  if (recInd) recInd.textContent = '';
+  const mbInit = $('mm-mode');
+  if (mbInit) { mbInit.textContent = '实时'; mbInit.className = 'hint ok'; }
+  try {
+    const ctx = canvas && canvas.getContext('2d');
+    if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+  } catch (_e) {}
   const recorded = [];
   let videoRecorder = null;
   let videoChunks = [];
@@ -1124,6 +1131,7 @@ function openMirror(serial, opts = {}) {
     hideLoading();
     if (videoRecorder && videoRecorder.state !== 'inactive') videoRecorder.stop();
     if (State.mirror) { State.mirror.close(); State.mirror = null; }
+    if (recInd) recInd.textContent = '';
     $('mirror-modal').classList.add('hidden');
   };
   $('mm-close').onclick = closeMirror;
