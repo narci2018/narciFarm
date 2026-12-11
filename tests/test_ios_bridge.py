@@ -519,6 +519,12 @@ def test_prepare_ios18_device_and_builtin_signer_endpoints(api, monkeypatch, tmp
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
 
+    # Mock usbmuxd 响应：验证优先将数字 DeviceID "2" 传给 plumesign，空列表时回退带连字符标准 UDID
+    mux_devices = [
+        {"DeviceID": 2, "Properties": {"ConnectionType": "USB", "DeviceID": 2, "SerialNumber": "00008101001869990283001E"}},
+    ]
+    monkeypatch.setattr(ios_bridge, "_usbmuxd_list_devices_sync", lambda timeout=2.5: list(mux_devices))
+
     a0 = tc.get("/api/ios/apple_accounts", headers=headers).json()
     assert a0["selected"] is None
 
@@ -533,13 +539,21 @@ def test_prepare_ios18_device_and_builtin_signer_endpoints(api, monkeypatch, tmp
     a1 = tc.get("/api/ios/apple_accounts", headers=headers).json()
     assert a1["selected"] == "test@icloud.com"
 
-    # 验证 go-ios 返回的 24 位无连字符 UDID 会自动转换为 plumesign 所需的带连字符标准 UDID
+    # 1) usbmuxd 在线时，传入 plumesign 的 --udid 应为数字 DeviceID "2"，响应 udid 为标准带连字符格式
     s1 = tc.post("/api/ios/sign_install_wda", json={"udid": "00008101001869990283001E"}, headers=headers)
     assert s1.status_code == 200 and s1.json()["ok"] is True
     assert s1.json()["udid"] == "00008101-001869990283001E"
+    assert s1.json()["device_id"] == "2"
     assert sign_cmds and "--udid" in sign_cmds[-1]
     uid_idx = sign_cmds[-1].index("--udid")
-    assert sign_cmds[-1][uid_idx + 1] == "00008101-001869990283001E"
+    assert sign_cmds[-1][uid_idx + 1] == "2"
+
+    # 2) usbmuxd 返回空时，回退传入带连字符的标准 UDID "00008101-001869990283001E"
+    mux_devices.clear()
+    s2 = tc.post("/api/ios/sign_install_wda", json={"udid": "00008101001869990283001E"}, headers=headers)
+    assert s2.status_code == 200 and s2.json()["ok"] is True
+    uid_idx2 = sign_cmds[-1].index("--udid")
+    assert sign_cmds[-1][uid_idx2 + 1] == "00008101-001869990283001E"
 
     lo = tc.post("/api/ios/apple_logout", headers=headers)
     assert lo.status_code == 200 and lo.json()["ok"] is True
@@ -556,3 +570,14 @@ def test_ios_udid_format_helpers():
     legacy = "4e8d3b9e2a1f7c6b0d5a4e3f2a1b0c9d8e7f6a5b"
     assert ios_bridge._format_apple_udid(legacy) == legacy
     assert ios_bridge._format_go_ios_udid(legacy) == legacy
+
+
+def test_resolve_usbmuxd_device_id_prefers_usb(monkeypatch):
+    fake_entries = [
+        {"DeviceID": 9, "Properties": {"ConnectionType": "Network", "DeviceID": 9, "SerialNumber": "00008101001869990283001E"}},
+        {"DeviceID": 2, "Properties": {"ConnectionType": "USB", "DeviceID": 2, "SerialNumber": "00008101001869990283001E"}},
+    ]
+    monkeypatch.setattr(ios_bridge, "_usbmuxd_list_devices_sync", lambda timeout=2.5: fake_entries)
+    assert asyncio.run(ios_bridge._resolve_usbmuxd_device_id("00008101001869990283001E")) == "2"
+    assert asyncio.run(ios_bridge._resolve_usbmuxd_device_id("00008101-001869990283001E")) == "2"
+    assert asyncio.run(ios_bridge._resolve_usbmuxd_device_id("999999990000000000000000")) is None

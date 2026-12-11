@@ -15,10 +15,12 @@ import hashlib
 import io
 import json
 import os
+import plistlib
 import re
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -90,6 +92,90 @@ async def _resolve_apple_udid(udid: str) -> str:
         if isinstance(info, dict) and info.get("UniqueDeviceID"):
             return str(info["UniqueDeviceID"]).strip()
     return fallback
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    """从阻塞 socket 精确读取 n 字节，遇到提前断开返回已读片段。"""
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _usbmuxd_list_devices_sync(timeout: float = 2.5) -> list[dict[str, Any]]:
+    """查询本机 Apple Mobile Device Service (usbmuxd) 返回当前连接设备及数字 DeviceID。"""
+    env_addr = (os.environ.get("USBMUXD_SOCKET_ADDRESS") or "").strip()
+    sock: Optional[socket.socket] = None
+    try:
+        if env_addr:
+            if ":" in env_addr and not env_addr.startswith("/"):
+                host, _, port_s = env_addr.rpartition(":")
+                sock = socket.create_connection((host or "127.0.0.1", int(port_s)), timeout=timeout)
+            elif hasattr(socket, "AF_UNIX"):
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(timeout)
+                sock.connect(env_addr)
+        elif sys.platform == "win32":
+            sock = socket.create_connection(("127.0.0.1", 27015), timeout=timeout)
+        elif hasattr(socket, "AF_UNIX"):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            sock.connect("/var/run/usbmuxd")
+        if sock is None:
+            return []
+        sock.settimeout(timeout)
+        body = plistlib.dumps({
+            "MessageType": "ListDevices",
+            "ClientVersionString": "narciFarm",
+            "ProgName": "narciFarm",
+        })
+        sock.sendall(struct.pack("<IIII", 16 + len(body), 1, 8, 1) + body)
+        hdr = _recv_exact(sock, 16)
+        if len(hdr) < 16:
+            return []
+        total_len, _ver, _msg, _tag = struct.unpack("<IIII", hdr)
+        if total_len <= 16 or total_len > 4 * 1024 * 1024:
+            return []
+        payload = _recv_exact(sock, total_len - 16)
+        if len(payload) < total_len - 16:
+            return []
+        parsed = plistlib.loads(payload)
+        items = parsed.get("DeviceList", []) if isinstance(parsed, dict) else []
+        return [x for x in items if isinstance(x, dict)]
+    except Exception:
+        return []
+    finally:
+        if sock is not None:
+            with contextlib.suppress(Exception):
+                sock.close()
+
+
+async def _resolve_usbmuxd_device_id(udid: str) -> Optional[str]:
+    """根据 UDID 从 usbmuxd 映射数字 DeviceID（优先 USB 连接），供 plumesign v2.7.x --udid 使用。"""
+    target = re.sub(r"-", "", str(udid or "").strip()).lower()
+    if not target:
+        return None
+    items = await asyncio.to_thread(_usbmuxd_list_devices_sync)
+    usb_match: Optional[str] = None
+    fallback_match: Optional[str] = None
+    for item in items:
+        props = item.get("Properties") if isinstance(item.get("Properties"), dict) else item
+        serial = re.sub(r"-", "", str(props.get("SerialNumber") or item.get("SerialNumber") or "").strip()).lower()
+        if serial != target:
+            continue
+        dev_id = props.get("DeviceID") if props.get("DeviceID") is not None else item.get("DeviceID")
+        if dev_id is None:
+            continue
+        conn_type = str(props.get("ConnectionType") or "").strip().lower()
+        if conn_type == "usb":
+            usb_match = str(dev_id)
+            break
+        if fallback_match is None:
+            fallback_match = str(dev_id)
+    return usb_match or fallback_match
 
 
 def _default_mjpeg_url(base_url: str, protocol: str) -> str:
@@ -1836,46 +1922,60 @@ class IosSignerManager:
         if not accts.get("selected"):
             raise IosBridgeError("请先在下方登录 Apple ID（免费个人账号即可），再执行签名安装")
 
-        target_udid = await _resolve_apple_udid(udid)
-        cmd = [
-            plume, "sign",
-            "-p", ipa,
-            "--apple-id",
-            "--register-and-install",
-            "--udid", target_udid,
-        ]
-        if custom_bundle_id.strip():
-            cmd += ["--custom-identifier", custom_bundle_id.strip()]
+        apple_udid = await _resolve_apple_udid(udid)
+        mux_id = await _resolve_usbmuxd_device_id(udid)
+        candidates: list[str] = []
+        for cand in ([mux_id, apple_udid] if mux_id else [apple_udid]):
+            if cand and cand not in candidates:
+                candidates.append(cand)
 
         kwargs: dict[str, Any] = {"env": self._plume_env()}
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            **kwargs,
-        )
-        try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=180.0)
-        except asyncio.TimeoutError as e:
-            with contextlib.suppress(Exception):
-                proc.kill()
-            raise IosBridgeError("签名与安装超时（超过 180 秒），请检查网络与 USB 连接") from e
+        last_txt = ""
+        for idx, cand_udid in enumerate(candidates):
+            cmd = [
+                plume, "sign",
+                "-p", ipa,
+                "--apple-id",
+                "--register-and-install",
+                "--udid", cand_udid,
+            ]
+            if custom_bundle_id.strip():
+                cmd += ["--custom-identifier", custom_bundle_id.strip()]
 
-        txt = out.decode("utf-8", "replace")
-        if proc.returncode == 0:
-            bus.info(f"WDA 免费签名安装成功 -> iPhone ({target_udid})")
-            return {
-                "ok": True,
-                "udid": target_udid,
-                "ipa": ipa,
-                "message": "WDA 已签名并安装到手机！请打开手机「设置 -> 通用 -> VPN与设备管理」信任证书，确认「开发者模式」已开启，即可点「USB 转发并接入」。",
-            }
-        raw_tail = txt.strip()[-800:]
-        low = txt.lower()
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                **kwargs,
+            )
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=180.0)
+            except asyncio.TimeoutError as e:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                raise IosBridgeError("签名与安装超时（超过 180 秒），请检查网络与 USB 连接") from e
+
+            last_txt = out.decode("utf-8", "replace")
+            if proc.returncode == 0:
+                bus.info(f"WDA 免费签名安装成功 -> iPhone ({apple_udid}, id={cand_udid})")
+                return {
+                    "ok": True,
+                    "udid": apple_udid,
+                    "device_id": cand_udid,
+                    "ipa": ipa,
+                    "message": "WDA 已签名并安装到手机！请打开手机「设置 -> 通用 -> VPN与设备管理」信任证书，确认「开发者模式」已开启，即可点「USB 转发并接入」。",
+                }
+            low_cand = last_txt.lower()
+            if "device id" in low_cand and "not found" in low_cand and idx + 1 < len(candidates):
+                continue
+            break
+
+        raw_tail = last_txt.strip()[-800:]
+        low = last_txt.lower()
         if "maximum number of installed" in low or ("max" in low and "apps" in low):
             hint = f"免费 Apple ID 同一设备最多同时侧载 3 个应用，请先删除手机上其他自签应用后重试。\n{raw_tail}"
         elif "device id" in low and "not found" in low:
