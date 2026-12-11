@@ -1127,7 +1127,13 @@ function openMirror(serial, opts = {}) {
     $('mirror-modal').classList.add('hidden');
   };
   $('mm-close').onclick = closeMirror;
-  $('mm-quality').onchange = () => localStorage.setItem(`narciFarm.quality.${serial}`, $('mm-quality').value);
+  $('mm-quality').onchange = () => {
+    const q = $('mm-quality').value;
+    localStorage.setItem(`narciFarm.quality.${serial}`, q);
+    if (State.mirror && State.mirror.ws && State.mirror.ws.readyState === 1) {
+      State.mirror.ws.send(JSON.stringify({ action: 'quality', quality: q }));
+    }
+  };
   $('mm-direct').checked = localStorage.getItem('narciFarm.direct') !== '0';
   $('mm-direct').onchange = () => localStorage.setItem('narciFarm.direct', $('mm-direct').checked ? '1' : '0');
   $('mm-screen-on').onclick = () => State.mirror && State.mirror.send({ action: 'screen_power', on: true });

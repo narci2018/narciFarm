@@ -44,9 +44,9 @@ from .ios_ddi import find_restore_dir, mount_personalized_ddi_sync, read_device_
 PREFIX = "ios:"
 
 QUALITY_PRESETS = {
-    "high": {"fps": 30, "quality": 70, "scale": 100},
-    "medium": {"fps": 24, "quality": 45, "scale": 75},
-    "low": {"fps": 15, "quality": 25, "scale": 50},
+    "high": {"fps": 30, "quality": 85, "scale": 100},
+    "medium": {"fps": 30, "quality": 75, "scale": 100},
+    "low": {"fps": 20, "quality": 50, "scale": 65},
 }
 
 
@@ -327,6 +327,13 @@ def _encode_png_to_jpeg(png_bytes: bytes, quality: int = 50, scale: int = 75) ->
             rgb = rgb.resize((nw, nh), Image.Resampling.BILINEAR)
         buf = io.BytesIO()
         rgb.save(buf, format="JPEG", quality=max(15, min(95, quality)))
+        return buf.getvalue()
+
+
+def _jpeg_to_png(jpeg_bytes: bytes) -> bytes:
+    with Image.open(io.BytesIO(jpeg_bytes)) as img:
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="PNG")
         return buf.getvalue()
 
 
@@ -946,6 +953,7 @@ class IosSession:
         self.session_id: Optional[str] = None
         self._session_lock = asyncio.Lock()
         self._cmd_lock = asyncio.Lock()
+        self._snap_lock = asyncio.Lock()
         self._rpc_id = 0
 
         self._client = httpx.AsyncClient(base_url=self.base_url, timeout=15.0, trust_env=False)
@@ -953,6 +961,8 @@ class IosSession:
         self._stream_task: Optional[asyncio.Task] = None
         self._stream_quality = "medium"
         self._frame_times: deque[float] = deque(maxlen=120)
+        self._last_jpeg_bytes: Optional[bytes] = None
+        self._last_jpeg_at: float = 0.0
         self._last_snap_bytes: Optional[bytes] = None
         self._last_snap_at: float = 0.0
         self._managed_procs: list[subprocess.Popen] = []
@@ -991,6 +1001,14 @@ class IosSession:
 
     # ---------- 底层 HTTP / WDA / DeviceKit RPC ----------
 
+    async def _reset_http_client(self) -> None:
+        old = self._client
+        if isinstance(getattr(old, "_transport", None), httpx.MockTransport):
+            return
+        self._client = httpx.AsyncClient(base_url=self.base_url, timeout=15.0, trust_env=False)
+        with contextlib.suppress(Exception):
+            await old.aclose()
+
     async def _http(self, method: str, path: str, json_body: Optional[dict] = None,
                     timeout: float = 15.0) -> dict[str, Any]:
         if self.closed:
@@ -998,7 +1016,10 @@ class IosSession:
         try:
             resp = await self._client.request(method, path, json=json_body, timeout=timeout)
         except httpx.HTTPError as e:
-            raise IosBridgeError(f"[{self.serial}] iOS 请求失败 ({method} {path}): {e}") from e
+            detail = str(e).strip() or type(e).__name__
+            if isinstance(e, httpx.TransportError):
+                await self._reset_http_client()
+            raise IosBridgeError(f"[{self.serial}] iOS 请求失败 ({method} {path}): {detail}") from e
         self.last_seen = time.time()
         if resp.status_code >= 400:
             raise IosBridgeError(f"[{self.serial}] iOS 服务返回 {resp.status_code} ({path}): {resp.text[:240]}")
@@ -1017,6 +1038,19 @@ class IosSession:
             raise IosBridgeError(f"[{self.serial}] DeviceKit RPC 失败 ({method}): {err.get('message', err)}")
         return data.get("result")
 
+    def _wda_settings_payload(self, quality: Optional[str] = None) -> dict[str, Any]:
+        q = quality or self._stream_quality
+        preset = QUALITY_PRESETS.get(q, QUALITY_PRESETS["medium"])
+        return {
+            "settings": {
+                "mjpegServerFramerate": preset["fps"],
+                "mjpegServerScreenshotQuality": preset["quality"],
+                "mjpegScalingFactor": preset["scale"],
+                "waitForIdleTimeout": 0,
+                "animationCoolOffTimeout": 0,
+            }
+        }
+
     async def _ensure_wda_session(self, force_new: bool = False) -> str:
         async with self._session_lock:
             if self.session_id and not force_new:
@@ -1030,6 +1064,8 @@ class IosSession:
             if not sid:
                 raise IosBridgeError(f"[{self.serial}] 创建 WDA 会话未返回 sessionId")
             self.session_id = str(sid)
+            with contextlib.suppress(Exception):
+                await self._http("POST", f"/session/{self.session_id}/appium/settings", json_body=self._wda_settings_payload(), timeout=5.0)
             return self.session_id
 
     async def _wda_session_req(self, method: str, suffix: str, json_body: Optional[dict] = None,
@@ -1077,7 +1113,7 @@ class IosSession:
 
         # 读取逻辑坐标尺寸 (point)，用于对齐 narciFarm 的百分比坐标映射
         with contextlib.suppress(Exception):
-            await self.refresh_screen_info()
+            await self.refresh_screen_info(force=True)
         return self.to_dict()
 
     async def _probe_devicekit(self) -> dict[str, Any]:
@@ -1097,26 +1133,40 @@ class IosSession:
                 self.scale = int(info["scale"])
         return self.to_dict()
 
-    async def refresh_screen_info(self) -> tuple[int, int]:
-        if self.protocol == "devicekit":
-            info = await self._rpc("device.info", {}, timeout=8.0)
-            if isinstance(info, dict):
-                w = int(info.get("width") or info.get("screenWidth") or self.width or 390)
-                h = int(info.get("height") or info.get("screenHeight") or self.height or 844)
-                self.width, self.height = w, h
+    async def refresh_screen_info(self, force: bool = False) -> tuple[int, int]:
+        # 已有探测尺寸且非强制刷新时直接返回缓存，避免每 60s 的 window/size RPC 在视频播放时阻塞触控注入
+        if not force and self.width > 0 and self.height > 0:
             return self.width, self.height
 
-        sz = await self._wda_session_req("GET", "/window/size", timeout=8.0)
-        v = sz.get("value") if isinstance(sz.get("value"), dict) else sz
-        w = int(v.get("width") or 0)
-        h = int(v.get("height") or 0)
-        if w > 0 and h > 0:
-            self.width, self.height = w, h
-        with contextlib.suppress(Exception):
-            scr = await self._wda_session_req("GET", "/wda/screen", timeout=6.0)
-            sv = scr.get("value") if isinstance(scr.get("value"), dict) else scr
-            if sv.get("scale"):
-                self.scale = int(sv["scale"])
+        if self.protocol == "devicekit":
+            try:
+                info = await self._rpc("device.info", {}, timeout=8.0)
+                if isinstance(info, dict):
+                    w = int(info.get("width") or info.get("screenWidth") or self.width or 390)
+                    h = int(info.get("height") or info.get("screenHeight") or self.height or 844)
+                    self.width, self.height = w, h
+            except IosBridgeError:
+                if self.width > 0 and self.height > 0:
+                    return self.width, self.height
+                raise
+            return self.width, self.height
+
+        try:
+            sz = await self._wda_session_req("GET", "/window/size", timeout=8.0)
+            v = sz.get("value") if isinstance(sz.get("value"), dict) else sz
+            w = int(v.get("width") or 0)
+            h = int(v.get("height") or 0)
+            if w > 0 and h > 0:
+                self.width, self.height = w, h
+            with contextlib.suppress(Exception):
+                scr = await self._wda_session_req("GET", "/wda/screen", timeout=6.0)
+                sv = scr.get("value") if isinstance(scr.get("value"), dict) else scr
+                if sv.get("scale"):
+                    self.scale = int(sv["scale"])
+        except IosBridgeError:
+            if self.width > 0 and self.height > 0:
+                return self.width, self.height
+            raise
         return self.width, self.height
 
     # ---------- 设备信息 / 电量 / 唤醒 / 锁屏 ----------
@@ -1334,28 +1384,44 @@ class IosSession:
             pass
         return []
 
-    async def screenshot_bytes(self, timeout: float = 15.0) -> bytes:
+    async def screenshot_bytes(self, timeout: float = 15.0, use_stream_cache: bool = True) -> bytes:
         now = time.time()
-        if self._stream_task and not self._stream_task.done() and self._last_snap_bytes and now - self._last_snap_at < 2.0:
-            return self._last_snap_bytes
+        streaming = self._stream_task is not None and not self._stream_task.done()
+        if use_stream_cache and streaming and self._last_jpeg_bytes and now - self._last_jpeg_at < 3.0:
+            if self._last_snap_bytes and self._last_snap_at >= self._last_jpeg_at:
+                return self._last_snap_bytes
+            with contextlib.suppress(Exception):
+                png = _jpeg_to_png(self._last_jpeg_bytes)
+                self._last_snap_bytes, self._last_snap_at = png, time.time()
+                return png
 
-        if self.protocol == "devicekit":
-            res = await self._rpc("device.screenshot", {"format": "png"}, timeout=timeout)
-            b64 = res.get("data") if isinstance(res, dict) else str(res or "")
+        async with self._snap_lock:
+            now2 = time.time()
+            if use_stream_cache and self._last_snap_bytes and now2 - self._last_snap_at < 1.5:
+                return self._last_snap_bytes
+            if use_stream_cache and streaming and self._last_jpeg_bytes and now2 - self._last_jpeg_at < 3.0:
+                with contextlib.suppress(Exception):
+                    png = _jpeg_to_png(self._last_jpeg_bytes)
+                    self._last_snap_bytes, self._last_snap_at = png, time.time()
+                    return png
+
+            if self.protocol == "devicekit":
+                res = await self._rpc("device.screenshot", {"format": "png"}, timeout=timeout)
+                b64 = res.get("data") if isinstance(res, dict) else str(res or "")
+                raw = base64.b64decode(b64)
+                self._last_snap_bytes, self._last_snap_at = raw, time.time()
+                return raw
+
+            r = await self._http("GET", "/screenshot", timeout=timeout)
+            b64 = str(r.get("value") or "")
+            if not b64:
+                r = await self._wda_session_req("GET", "/screenshot", timeout=timeout)
+                b64 = str(r.get("value") or "")
+            if not b64:
+                raise IosBridgeError(f"[{self.serial}] iOS 截图返回空数据")
             raw = base64.b64decode(b64)
             self._last_snap_bytes, self._last_snap_at = raw, time.time()
             return raw
-
-        r = await self._http("GET", "/screenshot", timeout=timeout)
-        b64 = str(r.get("value") or "")
-        if not b64:
-            r = await self._wda_session_req("GET", "/screenshot", timeout=timeout)
-            b64 = str(r.get("value") or "")
-        if not b64:
-            raise IosBridgeError(f"[{self.serial}] iOS 截图返回空数据")
-        raw = base64.b64decode(b64)
-        self._last_snap_bytes, self._last_snap_at = raw, time.time()
-        return raw
 
     async def dump_hierarchy_xml(self) -> str:
         if self.protocol == "devicekit":
@@ -1373,7 +1439,10 @@ class IosSession:
     def _fanout_jpeg(self, jpeg_bytes: bytes) -> None:
         if not jpeg_bytes:
             return
-        self._frame_times.append(time.time())
+        now = time.time()
+        self._last_jpeg_bytes = jpeg_bytes
+        self._last_jpeg_at = now
+        self._frame_times.append(now)
         pkt = ("bytes", b"\x04" + jpeg_bytes)
         for q in list(self._subscribers):
             if q.full():
@@ -1385,15 +1454,12 @@ class IosSession:
     async def _push_wda_stream_settings(self, quality: str) -> None:
         if self.protocol != "wda":
             return
-        preset = QUALITY_PRESETS.get(quality, QUALITY_PRESETS["medium"])
         with contextlib.suppress(Exception):
-            await self._wda_session_req("POST", "/appium/settings", json_body={
-                "settings": {
-                    "mjpegServerFramerate": preset["fps"],
-                    "mjpegServerScreenshotQuality": preset["quality"],
-                    "mjpegScalingFactor": preset["scale"],
-                }
-            }, timeout=5.0)
+            await self._wda_session_req("POST", "/appium/settings", json_body=self._wda_settings_payload(quality), timeout=5.0)
+
+    async def set_stream_quality(self, quality: str) -> None:
+        self._stream_quality = quality if quality in QUALITY_PRESETS else "medium"
+        await self._push_wda_stream_settings(self._stream_quality)
 
     async def _stream_mjpeg_once(self) -> bool:
         """从 WDA:9100 或 DeviceKit:/mjpeg 读取 MJPEG 流并提取每帧 JPEG。"""
@@ -1427,10 +1493,10 @@ class IosSession:
         return got_frame
 
     async def _stream_loop(self) -> None:
-        preset = QUALITY_PRESETS.get(self._stream_quality, QUALITY_PRESETS["medium"])
         await self._push_wda_stream_settings(self._stream_quality)
         mjpeg_failures = 0
         while not self.closed and self._subscribers:
+            preset = QUALITY_PRESETS.get(self._stream_quality, QUALITY_PRESETS["medium"])
             if mjpeg_failures < 2:
                 try:
                     ok = await self._stream_mjpeg_once()
@@ -1445,7 +1511,7 @@ class IosSession:
                     mjpeg_failures += 1
             # 兜底: MJPEG 端口未通时轮询 /screenshot 并编码 JPEG 推送 0x04 帧
             try:
-                png = await self.screenshot_bytes(timeout=8.0)
+                png = await self.screenshot_bytes(timeout=8.0, use_stream_cache=False)
                 jpeg = _encode_png_to_jpeg(png, quality=preset["quality"], scale=preset["scale"])
                 self._fanout_jpeg(jpeg)
             except asyncio.CancelledError:

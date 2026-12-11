@@ -902,3 +902,93 @@ def test_sign_install_wda_error35_device_already_exists_fallback(tmp_path, monke
     assert body["device_id"] == "2"
     assert len(device_install_calls) == 1
     assert "-u" in device_install_calls[0] and device_install_calls[0][device_install_calls[0].index("-u") + 1] == "2"
+
+
+def test_ios_stream_stability_quality_and_screenshot_cache(api, monkeypatch):
+    tc, headers = api
+    counts = {"window_size": 0, "screenshot": 0}
+    settings_log: list[dict] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        method = request.method
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+
+        if path == "/status":
+            return httpx.Response(200, json={
+                "value": {"state": "success", "sessionId": "wda-q-1", "os": {"name": "iOS", "version": "18.7"}, "device": {"name": "iPhone 12"}}
+            })
+        if path.endswith("/window/size"):
+            counts["window_size"] += 1
+            return httpx.Response(200, json={"value": {"width": 390, "height": 844}})
+        if path.endswith("/wda/screen"):
+            return httpx.Response(200, json={"value": {"scale": 3}})
+        if path.endswith("/appium/settings") and method == "POST":
+            settings_log.append((body or {}).get("settings") or {})
+            return httpx.Response(200, json={"value": None})
+        if path == "/screenshot":
+            counts["screenshot"] += 1
+            return httpx.Response(200, json={"value": base64.b64encode(SAMPLE_PNG).decode("ascii")})
+        if path.endswith("/actions"):
+            return httpx.Response(200, json={"value": None})
+        if str(request.url).endswith(":9100") or str(request.url).endswith(":9100/"):
+            import io as _io
+            from PIL import Image as _Image
+            buf = _io.BytesIO()
+            _Image.new("RGB", (2, 2), (255, 0, 0)).save(buf, format="JPEG")
+            boundary = b"--BoundaryString\r\nContent-Type: image/jpeg\r\n\r\n" + buf.getvalue() + b"\r\n"
+            return httpx.Response(200, content=boundary * 4, headers={"Content-Type": "multipart/x-mixed-replace; boundary=BoundaryString"})
+        return httpx.Response(404, json={"error": f"unhandled {path}"})
+
+    transport = httpx.MockTransport(_handler)
+    RealAsyncClient = httpx.AsyncClient
+    orig_init = IosSession.__init__
+
+    def patched_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        self._client = RealAsyncClient(base_url=self.base_url, transport=transport, timeout=15.0)
+
+    monkeypatch.setattr(IosSession, "__init__", patched_init)
+    monkeypatch.setattr("narci.ios_bridge.httpx.AsyncClient", lambda **kw: RealAsyncClient(transport=transport, **kw))
+
+    try:
+        conn = tc.post("/api/ios/connect", json={"url": "http://192.168.11.88:8100", "protocol": "wda"}, headers=headers)
+        assert conn.status_code == 200
+        serial = conn.json()["device"]["serial"]
+        sess = ios_hub.get(serial)
+        assert sess is not None
+        assert counts["window_size"] == 1
+
+        # 清空服务端尺寸缓存再发点击，验证 iOS 直接复用 sess.width/height 而不再次请求 /window/size
+        nm._wm_size_cache.pop(serial, None)
+        tap_r = tc.post(f"/api/devices/{serial}/input", json={"action": "tap", "params": {"x_pct": 0.5, "y_pct": 0.5}}, headers=headers)
+        assert tap_r.status_code == 200
+        assert counts["window_size"] == 1
+
+        # 打开投屏流 -> 发送实时清晰度切换 action="quality" -> 校验直接用 MJPEG 帧返回 screenshot.png（不打 /screenshot）
+        auth_token = headers["Authorization"].split()[1]
+        with tc.websocket_connect(f"/ws/mirror/{serial}?token={auth_token}&quality=medium") as mws:
+            got_frame = False
+            for _ in range(8):
+                frame = mws.receive()
+                if frame.get("bytes") and frame["bytes"][0] == 0x04:
+                    got_frame = True
+                    break
+            assert got_frame is True
+
+            assert any(s.get("mjpegScalingFactor") == 100 and s.get("mjpegServerScreenshotQuality", 0) >= 75 and s.get("waitForIdleTimeout") == 0 for s in settings_log)
+
+            mws.send_json({"action": "quality", "quality": "high"})
+            mws.send_json({"action": "stats"})
+            for _ in range(8):
+                frame = mws.receive()
+                if frame.get("text") and '"stats"' in frame["text"]:
+                    break
+            assert any(s.get("mjpegServerScreenshotQuality") == 85 and s.get("mjpegScalingFactor") == 100 for s in settings_log)
+
+            png_r = tc.get(f"/api/devices/{serial}/screenshot.png", headers=headers)
+            assert png_r.status_code == 200 and png_r.content.startswith(b"\x89PNG")
+            assert counts["screenshot"] == 0
+    finally:
+        for s in list(ios_hub.sessions()):
+            tc.post("/api/ios/disconnect", json={"serial": s.serial}, headers=headers)

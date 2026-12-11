@@ -1668,6 +1668,10 @@ async def ws_mirror(ws: WebSocket, serial: str):
                                 "width": sess.width,
                                 "height": sess.height,
                             })
+                    elif act == "quality":
+                        q = str(data.get("quality") or "medium")
+                        with suppress(Exception):
+                            await sess.set_stream_quality(q)
                     elif act in ("tap", "swipe", "text", "key"):
                         try:
                             _booking_guard(serial, user)
