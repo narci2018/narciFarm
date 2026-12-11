@@ -1050,13 +1050,38 @@ body.is-electron #btn-theme { display: none; }
 .btn-group-scan { display: inline-flex; align-items: center; }
 .btn-group-scan #btn-scan { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .btn-group-scan #btn-scan-opts { border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: none; width: 28px; }
-.lan-modal-panel { width: 640px; max-width: 96vw; padding: 0; overflow: hidden; }
+.lan-modal-panel {
+  display: flex; flex-direction: column;
+  width: 780px; min-width: 540px; max-width: 96vw;
+  height: min(86dvh, 780px); min-height: 440px; max-height: 94dvh;
+  padding: 0; overflow: hidden; resize: both;
+}
+.lan-modal-panel.is-expanded { width: 94vw !important; height: 92dvh !important; }
 .lan-modal-head {
+  flex-shrink: 0;
   display: flex; align-items: center; justify-content: space-between;
-  padding: 14px 18px; border-bottom: 1px solid var(--border); background: var(--surface-1);
+  padding: 12px 18px; border-bottom: 1px solid var(--border); background: var(--surface-1);
 }
 .lan-modal-title { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; color: var(--ink); }
-.lan-modal-body { padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 14px; max-height: 78dvh; overflow-y: auto; }
+.lan-tabs-bar { flex-shrink: 0; padding: 10px 18px 0; }
+.lan-modal-body {
+  flex: 1; min-height: 0;
+  padding: 12px 18px 14px; display: flex; flex-direction: column; gap: 12px;
+  overflow-y: auto;
+}
+.lan-modal-footer {
+  flex-shrink: 0;
+  padding: 10px 18px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-1);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.lan-result-head { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--ink-muted); }
+#lan-modal-result {
+  margin: 0; min-height: 52px; max-height: 200px;
+  overflow-y: auto; white-space: pre-wrap; word-break: break-word;
+  user-select: text; line-height: 1.5;
+}
 .lan-section { display: flex; flex-direction: column; gap: 8px; }
 .lan-divider { padding-top: 12px; border-top: 1px solid var(--border); }
 .lan-chips { display: flex; flex-wrap: wrap; gap: 6px; }

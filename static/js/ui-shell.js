@@ -646,6 +646,11 @@
     const iosConnectBtn = document.getElementById('ios-connect-go');
     const iosScanLanBtn = document.getElementById('ios-scan-lan');
     const iosConnList = document.getElementById('ios-connected-list');
+    const modalPanel = modal.querySelector('.lan-modal-panel');
+    const modalExpandBtn = document.getElementById('lan-modal-expand');
+    const modalFooter = document.getElementById('lan-modal-footer');
+    const resCopyBtn = document.getElementById('lan-result-copy');
+    const resClearBtn = document.getElementById('lan-result-clear');
     const resBox = document.getElementById('lan-modal-result');
     const scanBtn = document.getElementById('lan-scan-go');
     const directBtn = document.getElementById('lan-direct-go');
@@ -697,9 +702,16 @@
     }
 
     function showResult(msg) {
+      if (modalFooter) modalFooter.classList.remove('hidden');
       if (!resBox) return;
       resBox.textContent = msg;
       resBox.classList.remove('hidden');
+      resBox.scrollTop = 0;
+    }
+
+    function hideResult() {
+      if (modalFooter) modalFooter.classList.add('hidden');
+      if (resBox) resBox.textContent = '';
     }
 
     async function refreshModalData() {
@@ -853,7 +865,7 @@
 
     function open(tabName = 'scan') {
       modal.classList.remove('hidden');
-      if (resBox) resBox.classList.add('hidden');
+      hideResult();
       setLanTab(tabName);
       refreshModalData();
     }
@@ -864,6 +876,24 @@
 
     window.__openLanScanTab = open;
     trigger.onclick = () => open('scan');
+    if (modalExpandBtn && modalPanel) {
+      modalExpandBtn.onclick = () => {
+        modalPanel.style.width = '';
+        modalPanel.style.height = '';
+        modalPanel.classList.toggle('is-expanded');
+      };
+    }
+    if (resCopyBtn) {
+      resCopyBtn.onclick = async () => {
+        const txt = (resBox ? resBox.textContent : '').trim();
+        if (!txt) return;
+        try {
+          await navigator.clipboard.writeText(txt);
+          if (typeof toast === 'function') toast('已复制状态/错误信息', 'ok');
+        } catch (_e) {}
+      };
+    }
+    if (resClearBtn) resClearBtn.onclick = hideResult;
     document.getElementById('lan-modal-close')?.addEventListener('click', close);
     modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
     document.addEventListener('keydown', (e) => {

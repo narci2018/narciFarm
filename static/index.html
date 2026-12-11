@@ -1242,11 +1242,16 @@
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color:var(--accent)"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
         <span>局域网 Wi-Fi 设备扫描与直连</span>
       </div>
-      <button id="lan-modal-close" class="btn small icon-only ghost" title="关闭">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
-      </button>
+      <div style="display:flex;align-items:center;gap:4px">
+        <button id="lan-modal-expand" class="btn small icon-only ghost" title="放大 / 还原窗口（也可拖动右下角调节大小）">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="M21 3l-7 7"/><path d="M3 21l7-7"/></svg>
+        </button>
+        <button id="lan-modal-close" class="btn small icon-only ghost" title="关闭">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
     </div>
-    <div class="lan-modal-body">
+    <div class="lan-tabs-bar">
       <div class="lan-tabs" role="tablist">
         <button type="button" class="lan-tab active" data-lantab="scan">局域网扫描 &amp; 直连</button>
         <button type="button" class="lan-tab" data-lantab="usb">USB 转 Wi-Fi</button>
@@ -1254,6 +1259,8 @@
         <button type="button" class="lan-tab" data-lantab="apk">免 ADB 伴侣 APK</button>
         <button type="button" class="lan-tab" data-lantab="ios">iOS 群控接入</button>
       </div>
+    </div>
+    <div class="lan-modal-body">
 
       <div class="lan-pane" data-lanpane="scan">
         <div class="lan-section">
@@ -1459,8 +1466,16 @@
 
         <div id="ios-connected-list" class="ios-dev-list" style="margin-top:10px"></div>
       </div>
-
-      <div id="lan-modal-result" class="result-box hidden"></div>
+    </div>
+    <div id="lan-modal-footer" class="lan-modal-footer hidden">
+      <div class="lan-result-head">
+        <span>状态与错误信息（可滚动、可直接选中或复制；拖动窗口右下角或点右上角可放大）</span>
+        <div style="display:flex;gap:6px">
+          <button id="lan-result-copy" type="button" class="btn small">复制</button>
+          <button id="lan-result-clear" type="button" class="btn small ghost">收起</button>
+        </div>
+      </div>
+      <div id="lan-modal-result" class="result-box"></div>
     </div>
   </div>
 </div>
