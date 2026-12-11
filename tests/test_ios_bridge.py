@@ -976,7 +976,13 @@ def test_ios_stream_stability_quality_and_screenshot_cache(api, monkeypatch):
                     break
             assert got_frame is True
 
-            assert any(s.get("mjpegScalingFactor") == 100 and s.get("mjpegServerScreenshotQuality", 0) >= 75 and s.get("waitForIdleTimeout") == 0 for s in settings_log)
+            assert any(
+                s.get("mjpegScalingFactor") == 100
+                and s.get("mjpegServerScreenshotQuality", 0) >= 75
+                and s.get("waitForIdleTimeout") == 0
+                and s.get("defaultActiveApplication") == "com.apple.springboard"
+                for s in settings_log
+            )
 
             mws.send_json({"action": "quality", "quality": "high"})
             mws.send_json({"action": "stats"})

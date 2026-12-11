@@ -1062,6 +1062,8 @@ class IosSession:
                 "mjpegScalingFactor": preset["scale"],
                 "waitForIdleTimeout": 0,
                 "animationCoolOffTimeout": 0,
+                # 绕过抖音等高刷视频/直播 App 阻塞 AXServer 导致 /window/size 与 /actions 死锁
+                "defaultActiveApplication": "com.apple.springboard",
             }
         }
 
@@ -1069,7 +1071,16 @@ class IosSession:
         async with self._session_lock:
             if self.session_id and not force_new:
                 return self.session_id
-            payload = {"capabilities": {"alwaysMatch": {}, "firstMatch": [{}]}}
+            payload = {
+                "capabilities": {
+                    "alwaysMatch": {
+                        "shouldWaitForQuiescence": False,
+                        "waitForIdleTimeout": 0,
+                        "animationCoolOffTimeout": 0,
+                    },
+                    "firstMatch": [{}],
+                }
+            }
             data = await self._http("POST", "/session", json_body=payload, timeout=15.0)
             sid = data.get("sessionId")
             val = data.get("value")
@@ -1119,8 +1130,10 @@ class IosSession:
         val = status.get("value") if isinstance(status.get("value"), dict) else status
         os_info = val.get("os") if isinstance(val.get("os"), dict) else {}
         dev_info = val.get("device") if isinstance(val.get("device"), dict) else {}
-        if val.get("sessionId"):
-            self.session_id = str(val["sessionId"])
+        sid = val.get("sessionId") or status.get("sessionId")
+        if sid:
+            self.session_id = str(sid)
+            await self._push_wda_stream_settings(self._stream_quality)
         self.ios_version = str(os_info.get("version") or val.get("osVersion") or self.ios_version or "")
         self.model = str(dev_info.get("name") or os_info.get("name") or val.get("model") or self.model or "iPhone")
         self.udid = str(dev_info.get("udid") or val.get("udid") or self.udid or "")
