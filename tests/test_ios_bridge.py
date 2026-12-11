@@ -376,6 +376,8 @@ def test_discover_unpaired_usb_and_pair_endpoint(api, monkeypatch):
         return 1, "", "unknown"
 
     monkeypatch.setattr(ios_bridge, "_run_cli", _fake_cli)
+    monkeypatch.setattr(ios_bridge, "_usbmuxd_list_devices_sync", lambda timeout=2.5: [])
+    monkeypatch.setattr(ios_bridge, "_find_tool_binary", lambda names: "ios.exe" if "ios" in names[0] else None)
 
     r_usb = tc.get("/api/ios/usb", headers=headers)
     assert r_usb.status_code == 200
@@ -433,6 +435,7 @@ def test_prepare_ios18_device_and_builtin_signer_endpoints(api, monkeypatch, tmp
         return 0, "", ""
 
     monkeypatch.setattr(ios_bridge, "_run_cli", _fake_cli)
+    monkeypatch.setattr(ios_bridge, "_usbmuxd_list_devices_sync", lambda timeout=2.5: [])
 
     r_prep = tc.post("/api/ios/prepare_device", json={"udid": "UDID-IOS18"}, headers=headers)
     assert r_prep.status_code == 200
@@ -755,3 +758,65 @@ def test_wda_two_pass_xctest_signing_and_error_hints(tmp_path, monkeypatch, api)
     )
     assert ".xctest" in err_msg and "一键签名并安装 WDA" in err_msg
     assert "DDI" not in err_msg
+
+
+def test_fast_lockdown_info_and_timeout_error_hints(monkeypatch):
+    # 1) 测试 _run_cli 超时返回非空报错信息并 kill 进程
+    class _HangingProc:
+        def __init__(self):
+            self.returncode = None
+            self.killed = False
+
+        async def communicate(self):
+            await asyncio.sleep(5)
+            return b"", b""
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        async def wait(self):
+            return self.returncode
+
+    async def _hang_exec(*_a, **_kw):
+        return _HangingProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _hang_exec)
+    rc, _out, err = asyncio.run(ios_bridge._run_cli(["ios.exe", "info"], timeout=0.05))
+    assert rc == -1 and "超时" in err
+
+    # 2) 测试直连 lockdownd 读取设备信息优先于超时的 go-ios info
+    monkeypatch.setattr(ios_bridge, "_find_tool_binary", lambda names: "ios.exe" if "ios" in names[0] else None)
+    monkeypatch.setattr(
+        ios_bridge,
+        "_usbmuxd_list_devices_sync",
+        lambda timeout=2.5: [{"DeviceID": 3, "Properties": {"ConnectionType": "USB", "DeviceID": 3, "SerialNumber": "00008101001869990283001E"}}],
+    )
+    monkeypatch.setattr(
+        ios_bridge,
+        "read_device_info_sync",
+        lambda udid, dev_id, timeout=6.0: {
+            "DeviceName": "测试iPhone",
+            "ProductType": "iPhone13,2",
+            "ProductVersion": "18.7.8",
+            "UniqueDeviceID": "00008101-001869990283001E",
+        },
+    )
+    devs = asyncio.run(ios_bridge.discover_usb_devices())
+    assert len(devs) == 1
+    assert devs[0]["paired"] is True
+    assert devs[0]["name"] == "测试iPhone"
+    assert devs[0]["ios_version"] == "18.7.8"
+
+    # 3) 当 lockdownd 与 go-ios 均报非配对超时错误时，不再误报“尚未信任配对”
+    async def _timeout_cli(*_a, **_kw):
+        return -1, "", "命令超时 (12s)"
+
+    monkeypatch.setattr(ios_bridge, "_run_cli", _timeout_cli)
+    monkeypatch.setattr(
+        ios_bridge,
+        "read_device_info_sync",
+        lambda udid, dev_id, timeout=6.0: (_ for _ in ()).throw(RuntimeError("socket timeout")),
+    )
+    with pytest.raises(ios_bridge.IosBridgeError, match="读取 iPhone 设备信息失败"):
+        asyncio.run(ios_hub.prepare_ios_device("00008101001869990283001E"))

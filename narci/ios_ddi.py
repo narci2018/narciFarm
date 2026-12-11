@@ -53,8 +53,8 @@ def _lockdown_dirs() -> list[Path]:
     return [Path("/var/lib/lockdown")]
 
 
-def find_pairing_record(udid: str) -> dict[str, Any]:
-    """从本机 Apple Lockdown 目录读取设备配对证书与 HostID。"""
+def find_pairing_records(udid: str) -> list[dict[str, Any]]:
+    """从本机 Apple Lockdown 目录读取匹配该设备的所有配对记录（按修改时间从新到旧排序）。"""
     clean = str(udid or "").strip()
     variants = [clean]
     if re.fullmatch(r"[0-9A-Fa-f]{24}", clean):
@@ -63,23 +63,42 @@ def find_pairing_record(udid: str) -> dict[str, Any]:
         variants.append(f"{clean[:8]}{clean[9:]}")
 
     target_hex = re.sub(r"-", "", clean).lower()
+    seen_paths: set[str] = set()
+    cand_paths: list[Path] = []
     for d in _lockdown_dirs():
         if not d.is_dir():
             continue
         for name in variants:
             cand = d / f"{name}.plist"
             if cand.is_file():
-                with cand.open("rb") as f:
-                    data = plistlib.load(f)
-                if isinstance(data, dict) and data.get("HostCertificate"):
-                    return data
+                rp = str(cand.resolve())
+                if rp not in seen_paths:
+                    seen_paths.add(rp)
+                    cand_paths.append(cand)
         for cand in d.glob("*.plist"):
             if re.sub(r"-", "", cand.stem).lower() == target_hex:
-                with cand.open("rb") as f:
-                    data = plistlib.load(f)
-                if isinstance(data, dict) and data.get("HostCertificate"):
-                    return data
-    raise RuntimeError(f"未找到设备 {clean} 的配对记录（请先信任配对）")
+                rp = str(cand.resolve())
+                if rp not in seen_paths:
+                    seen_paths.add(rp)
+                    cand_paths.append(cand)
+
+    cand_paths.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    records: list[dict[str, Any]] = []
+    for p in cand_paths:
+        with contextlib.suppress(Exception):
+            with p.open("rb") as f:
+                data = plistlib.load(f)
+            if isinstance(data, dict) and data.get("HostCertificate"):
+                records.append(data)
+    return records
+
+
+def find_pairing_record(udid: str) -> dict[str, Any]:
+    """从本机 Apple Lockdown 目录读取最新配对记录。"""
+    records = find_pairing_records(udid)
+    if records:
+        return records[0]
+    raise RuntimeError(f"未找到设备 {str(udid or '').strip()} 的配对记录（请先信任配对）")
 
 
 def _open_usbmuxd_socket(timeout: float = 15.0) -> socket.socket:
@@ -184,28 +203,68 @@ def _wrap_device_tls(sock: socket.socket, pair_record: dict[str, Any]) -> ssl.SS
     return ctx.wrap_socket(sock, server_side=False)
 
 
-def _connect_image_mounter(device_id: int, pair_record: dict[str, Any]) -> tuple[socket.socket, int]:
+def _open_lockdown_session(
+    device_id: int,
+    pair_records: list[dict[str, Any]],
+    timeout: float = 10.0,
+) -> tuple[socket.socket, dict[str, Any], str, dict[str, Any]]:
+    """依次尝试最新配对记录建立 lockdownd 会话并升级 TLS。"""
+    last_err: Optional[Exception] = None
+    for rec in pair_records:
+        lock_sock: socket.socket = _usbmuxd_connect(device_id, 62078, timeout=timeout)
+        try:
+            _plist_send(lock_sock, {
+                "Request": "StartSession",
+                "HostID": rec["HostID"],
+                "SystemBUID": rec["SystemBUID"],
+            })
+            sess_resp = _plist_recv(lock_sock)
+            if sess_resp.get("Error"):
+                raise RuntimeError(f"lockdownd StartSession 失败: {sess_resp.get('Error')}")
+            session_id = str(sess_resp.get("SessionID") or "")
+            if sess_resp.get("EnableSessionSSL"):
+                lock_sock = _wrap_device_tls(lock_sock, rec)
+            return lock_sock, sess_resp, session_id, rec
+        except Exception as e:
+            last_err = e
+            with contextlib.suppress(Exception):
+                lock_sock.close()
+    raise RuntimeError(str(last_err or "lockdownd StartSession 失败"))
+
+
+def read_device_info_sync(udid: str, device_id: int, timeout: float = 6.0) -> dict[str, Any]:
+    """直连 usbmuxd + lockdownd GetValue 读取设备信息（约 100ms，不触发 instruments 服务）。"""
+    records = find_pairing_records(udid)
+    if not records:
+        raise RuntimeError(f"InvalidHostID: 未找到设备 {str(udid or '').strip()} 的配对记录")
+    lock_sock, _sess_resp, session_id, _rec = _open_lockdown_session(device_id, records, timeout=timeout)
+    try:
+        _plist_send(lock_sock, {"Request": "GetValue"})
+        val_resp = _plist_recv(lock_sock)
+        if val_resp.get("Error"):
+            raise RuntimeError(f"lockdownd GetValue 失败: {val_resp.get('Error')}")
+        val = val_resp.get("Value")
+        if not isinstance(val, dict):
+            raise RuntimeError(f"lockdownd GetValue 返回空设备信息: {val_resp}")
+        return val
+    finally:
+        if session_id:
+            with contextlib.suppress(Exception):
+                _plist_send(lock_sock, {"Request": "StopSession", "SessionID": session_id})
+        with contextlib.suppress(Exception):
+            lock_sock.close()
+
+
+def _connect_image_mounter(device_id: int, pair_record: Any) -> tuple[socket.socket, int]:
     """经 lockdownd 握手并启动 com.apple.mobile.mobile_image_mounter 服务。"""
-    lock_sock: socket.socket = _usbmuxd_connect(device_id, 62078, timeout=15.0)
-    session_id = ""
+    records = pair_record if isinstance(pair_record, list) else [pair_record]
+    lock_sock, _sess_resp, session_id, matched_rec = _open_lockdown_session(device_id, records, timeout=15.0)
     try:
         _plist_send(lock_sock, {"Request": "GetValue", "Key": "UniqueChipID"})
         val_resp = _plist_recv(lock_sock)
         ecid = int(val_resp.get("Value") or 0)
         if not ecid:
             raise RuntimeError(f"未能读取设备 ECID: {val_resp}")
-
-        _plist_send(lock_sock, {
-            "Request": "StartSession",
-            "HostID": pair_record["HostID"],
-            "SystemBUID": pair_record["SystemBUID"],
-        })
-        sess_resp = _plist_recv(lock_sock)
-        if sess_resp.get("Error"):
-            raise RuntimeError(f"lockdownd StartSession 失败: {sess_resp}")
-        session_id = str(sess_resp.get("SessionID") or "")
-        if sess_resp.get("EnableSessionSSL"):
-            lock_sock = _wrap_device_tls(lock_sock, pair_record)
 
         _plist_send(lock_sock, {
             "Request": "StartService",
@@ -226,7 +285,7 @@ def _connect_image_mounter(device_id: int, pair_record: dict[str, Any]) -> tuple
     svc_sock: socket.socket = _usbmuxd_connect(device_id, svc_port, timeout=60.0)
     try:
         if enable_svc_ssl:
-            svc_sock = _wrap_device_tls(svc_sock, pair_record)
+            svc_sock = _wrap_device_tls(svc_sock, matched_rec)
         return svc_sock, ecid
     except Exception:
         with contextlib.suppress(Exception):
@@ -392,11 +451,13 @@ def mount_personalized_ddi_sync(
     if restore_dir is None:
         raise RuntimeError(f"在 {ddi_base_or_restore} 下未找到 BuildManifest.plist")
 
-    pair_record = find_pairing_record(udid)
+    pair_records = find_pairing_records(udid)
+    if not pair_records:
+        raise RuntimeError(f"未找到设备 {udid} 的配对记录（请先信任配对）")
     with (restore_dir / "BuildManifest.plist").open("rb") as f:
         manifest = plistlib.load(f)
 
-    svc_sock, ecid = _connect_image_mounter(device_id, pair_record)
+    svc_sock, ecid = _connect_image_mounter(device_id, pair_records)
     try:
         # 1. 若手机已挂载个性化镜像直接返回成功
         _plist_send(svc_sock, {"Command": "LookupImage", "ImageType": "Personalized"})
@@ -438,7 +499,7 @@ def mount_personalized_ddi_sync(
         if not isinstance(signature, (bytes, bytearray)):
             with contextlib.suppress(Exception):
                 svc_sock.close()
-            svc_sock, ecid = _connect_image_mounter(device_id, pair_record)
+            svc_sock, ecid = _connect_image_mounter(device_id, pair_records)
             _plist_send(svc_sock, {
                 "Command": "QueryNonce",
                 "HostProcessName": "CoreDeviceService",

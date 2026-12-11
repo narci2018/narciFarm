@@ -39,7 +39,7 @@ from PIL import Image
 from . import db
 from .config import BASE_DIR, DATA_DIR, WRITABLE_DIR
 from .events import bus
-from .ios_ddi import find_restore_dir, mount_personalized_ddi_sync
+from .ios_ddi import find_restore_dir, mount_personalized_ddi_sync, read_device_info_sync
 
 PREFIX = "ios:"
 
@@ -85,14 +85,11 @@ def _format_go_ios_udid(udid: str) -> str:
 
 
 async def _resolve_apple_udid(udid: str) -> str:
-    """优先从 go-ios info 读取权威 UniqueDeviceID（含连字符），不可用时按格式推断。"""
+    """优先从 lockdownd / go-ios info 读取权威 UniqueDeviceID（含连字符），不可用时按格式推断。"""
     fallback = _format_apple_udid(udid)
-    go_ios = _find_tool_binary(("ios.exe", "ios"))
-    if go_ios:
-        irc, iout, _ = await _run_cli([go_ios, "info", f"--udid={_format_go_ios_udid(udid)}"], timeout=3.0)
-        info = _parse_json_lines(iout) if irc == 0 else None
-        if isinstance(info, dict) and info.get("UniqueDeviceID"):
-            return str(info["UniqueDeviceID"]).strip()
+    info, _ = await _read_usb_device_info(udid)
+    if isinstance(info, dict) and info.get("UniqueDeviceID"):
+        return str(info["UniqueDeviceID"]).strip()
     return fallback
 
 
@@ -682,6 +679,7 @@ async def _run_cli(cmd: list[str], timeout: float = 8.0) -> tuple[int, str, str]
     kwargs: dict[str, Any] = {}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc: Any = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -691,8 +689,64 @@ async def _run_cli(cmd: list[str], timeout: float = 8.0) -> tuple[int, str, str]
         )
         out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         return proc.returncode or 0, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+    except asyncio.TimeoutError:
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=1.5)
+        return -1, "", f"命令超时 ({timeout:.0f}s)"
     except Exception as e:
         return -1, "", str(e)
+
+
+async def _read_usb_device_info(udid: str) -> tuple[Optional[dict[str, Any]], str]:
+    """优先直连 usbmuxd + lockdownd GetValue 读取设备信息 (~100ms)，失败再回退 go-ios info。"""
+    lock_err = ""
+    mux_id = await _resolve_usbmuxd_device_id(udid)
+    if mux_id:
+        try:
+            info = await asyncio.to_thread(read_device_info_sync, udid, int(mux_id), 6.0)
+            if isinstance(info, dict) and info:
+                return info, ""
+        except Exception as e:
+            lock_err = str(e)
+
+    go_ios = _find_tool_binary(("ios.exe", "ios"))
+    if go_ios:
+        go_udid = _format_go_ios_udid(udid)
+        irc, iout, ierr = await _run_cli([go_ios, "info", f"--udid={go_udid}"], timeout=12.0)
+        parsed = _parse_json_lines(iout) if irc == 0 else None
+        if isinstance(parsed, dict):
+            return parsed, ""
+        go_err = (ierr or iout or f"rc={irc}").strip()
+        return None, f"{lock_err}; {go_err}".strip("; ") if lock_err else go_err
+
+    return None, lock_err or "未检测到可用 iOS 工具链"
+
+
+def _is_unpaired_hint(err_hint: str) -> bool:
+    low = str(err_hint or "").lower()
+    return any(
+        k in low
+        for k in (
+            "invalidhostid",
+            "passwordprotected",
+            "userdeniedpairing",
+            "pairingdialogresponsepending",
+            "untrusted",
+            "not paired",
+            "配对记录",
+            "信任配对",
+            "pair",
+        )
+    )
+
+
+def _raise_usb_info_error(err_hint: str) -> None:
+    if not err_hint or _is_unpaired_hint(err_hint):
+        raise IosBridgeError("该 iPhone 尚未信任配对，请先解锁手机点「触发信任配对」并在手机屏幕点「信任」")
+    raise IosBridgeError(f"读取 iPhone 设备信息失败: {err_hint[:240]}")
 
 
 async def discover_usb_devices() -> list[dict[str, Any]]:
@@ -700,48 +754,64 @@ async def discover_usb_devices() -> list[dict[str, Any]]:
     tc = detect_toolchains()
     devices: dict[str, dict[str, Any]] = {}
 
+    seen_hex: set[str] = set()
+    udids: list[str] = []
+
+    def _add_udid(raw_u: str) -> None:
+        u = _format_go_ios_udid(raw_u)
+        hx = re.sub(r"-", "", u).lower()
+        if u and hx and hx not in seen_hex:
+            seen_hex.add(hx)
+            udids.append(u)
+
+    # 优先从本机 usbmuxd 秒级读取已连接的物理 USB 设备
+    mux_items = await asyncio.to_thread(_usbmuxd_list_devices_sync, 2.0)
+    for item in mux_items:
+        props = item.get("Properties") if isinstance(item.get("Properties"), dict) else item
+        conn_type = str(props.get("ConnectionType") or "").strip().lower()
+        serial = str(props.get("SerialNumber") or item.get("SerialNumber") or "").strip()
+        if serial and (not conn_type or conn_type == "usb"):
+            _add_udid(serial)
+
     if tc["go_ios"]:
-        rc, out, _ = await _run_cli([tc["go_ios"], "list"], timeout=6.0)
-        udids: list[str] = []
+        rc, out, _ = await _run_cli([tc["go_ios"], "list"], timeout=10.0)
         parsed = _parse_json_lines(out) if rc == 0 else None
         raw_list = parsed.get("deviceList", parsed) if isinstance(parsed, dict) else parsed
         if isinstance(raw_list, list):
             for item in raw_list:
                 if isinstance(item, str) and item.strip():
-                    udids.append(item.strip())
+                    _add_udid(item.strip())
                 elif isinstance(item, dict):
                     u = str(item.get("Udid") or item.get("udid") or "").strip()
                     if u:
-                        udids.append(u)
+                        _add_udid(u)
         elif rc == 0 and out.strip():
             for line in out.splitlines():
                 u = line.strip()
                 if u and re.match(r"^[0-9A-Fa-f-]{16,45}$", u):
-                    udids.append(u)
+                    _add_udid(u)
 
-        for udid in udids:
-            irc, iout, ierr = await _run_cli([tc["go_ios"], "info", f"--udid={udid}"], timeout=4.0)
-            info = _parse_json_lines(iout) if irc == 0 else None
-            if isinstance(info, dict):
-                devices[udid] = {
-                    "udid": udid,
-                    "name": str(info.get("DeviceName") or info.get("ProductType") or "iPhone"),
-                    "model": str(info.get("ProductType") or "iPhone"),
-                    "ios_version": str(info.get("ProductVersion") or ""),
-                    "paired": True,
-                    "source": "go-ios",
-                }
-            else:
-                err_hint = (ierr or iout or "").strip()
-                devices[udid] = {
-                    "udid": udid,
-                    "name": "待信任配对 iPhone",
-                    "model": "iPhone",
-                    "ios_version": "",
-                    "paired": False,
-                    "pair_error": err_hint[:200],
-                    "source": "go-ios",
-                }
+    for udid in udids:
+        info, err_hint = await _read_usb_device_info(udid)
+        if isinstance(info, dict):
+            devices[udid] = {
+                "udid": udid,
+                "name": str(info.get("DeviceName") or info.get("ProductType") or "iPhone"),
+                "model": str(info.get("ProductType") or "iPhone"),
+                "ios_version": str(info.get("ProductVersion") or ""),
+                "paired": True,
+                "source": "go-ios" if tc["go_ios"] else "usbmuxd",
+            }
+        else:
+            devices[udid] = {
+                "udid": udid,
+                "name": "待信任配对 iPhone" if _is_unpaired_hint(err_hint) or not err_hint else "USB iPhone（读取超时/繁忙）",
+                "model": "iPhone",
+                "ios_version": "",
+                "paired": False,
+                "pair_error": err_hint[:200],
+                "source": "go-ios" if tc["go_ios"] else "usbmuxd",
+            }
 
     if not devices and tc["tidevice"]:
         cmd = [sys.executable, "-m", "tidevice", "list", "--json"] if _python_module_exists("tidevice") else ["tidevice", "list", "--json"]
@@ -1644,10 +1714,9 @@ class IosHub:
         if not go_ios:
             raise IosBridgeError("未找到 go-ios")
         go_udid = _format_go_ios_udid(udid)
-        irc, iout, _ = await _run_cli([go_ios, "info", f"--udid={go_udid}"], timeout=4.0)
-        if irc != 0:
-            raise IosBridgeError("该 iPhone 尚未信任配对，请先解锁手机点「触发信任配对」")
-        info = _parse_json_lines(iout) or {}
+        info, err_hint = await _read_usb_device_info(udid)
+        if not isinstance(info, dict):
+            _raise_usb_info_error(err_hint)
         ios_ver = str(info.get("ProductVersion") or "")
         major = self._parse_major_ios(ios_ver)
 
@@ -1716,10 +1785,9 @@ class IosHub:
             go_udid = _format_go_ios_udid(udid)
             apple_udid = _format_apple_udid(udid)
             if tc["go_ios"]:
-                irc, iout, _ierr = await _run_cli([tc["go_ios"], "info", f"--udid={go_udid}"], timeout=4.0)
-                if irc != 0:
-                    raise IosBridgeError("该 iPhone 尚未信任此电脑，请先解锁手机点击「触发信任配对」并在手机屏幕点「信任」")
-                info = _parse_json_lines(iout) or {}
+                info, err_hint = await _read_usb_device_info(udid)
+                if not isinstance(info, dict):
+                    _raise_usb_info_error(err_hint)
                 ios_major = self._parse_major_ios(str(info.get("ProductVersion") or ""))
                 if start_wda:
                     if ios_major >= 17:
