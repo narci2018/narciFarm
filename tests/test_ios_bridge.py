@@ -429,7 +429,7 @@ def test_prepare_ios18_device_and_builtin_signer_endpoints(api, monkeypatch, tmp
         if sub == "image":
             return 0, "mounted ok", ""
         if sub == "devmode":
-            return 0, '{"enabled":true}', ""
+            return 0, '{"DeveloperModeEnabled":true}', ""
         return 0, "", ""
 
     monkeypatch.setattr(ios_bridge, "_run_cli", _fake_cli)
@@ -581,3 +581,71 @@ def test_resolve_usbmuxd_device_id_prefers_usb(monkeypatch):
     assert asyncio.run(ios_bridge._resolve_usbmuxd_device_id("00008101001869990283001E")) == "2"
     assert asyncio.run(ios_bridge._resolve_usbmuxd_device_id("00008101-001869990283001E")) == "2"
     assert asyncio.run(ios_bridge._resolve_usbmuxd_device_id("999999990000000000000000")) is None
+
+
+def test_ios_ddi_restore_rules_and_tss_parse():
+    import plistlib
+    from narci.ios_ddi import apply_restore_request_rules, parse_tss_response
+
+    entry = {"Digest": b"abc", "Trusted": True}
+    tss_params = {"ApProductionMode": True, "ApSecurityMode": True, "ApSupportsImg4": True}
+    rules = [
+        {
+            "Conditions": {"ApRawProductionMode": True, "ApRawSecurityMode": True},
+            "Actions": {"EPRO": True, "ESEC": True, "SkipMe": 255},
+        },
+        {
+            "Conditions": {"ApRawProductionMode": False},
+            "Actions": {"EPRO": False},
+        },
+    ]
+    apply_restore_request_rules(entry, tss_params, rules)
+    assert entry["EPRO"] is True
+    assert entry["ESEC"] is True
+    assert "SkipMe" not in entry
+
+    ticket_xml = plistlib.dumps({"ApImg4Ticket": b"\x30\x82\x01\x00"}, fmt=plistlib.FMT_XML).decode("utf-8")
+    raw_ok = f"STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING={ticket_xml}"
+    assert parse_tss_response(raw_ok) == b"\x30\x82\x01\x00"
+
+    with pytest.raises(RuntimeError, match="STATUS=94"):
+        parse_tss_response("STATUS=94&MESSAGE=This device isn't eligible&REQUEST_STRING=")
+
+
+def test_ensure_ddi_mounted_falls_back_on_windows_x509(tmp_path, monkeypatch):
+    ddi_dir = tmp_path / "ddi"
+    restore_dir = ddi_dir / "ddi-17E5179g" / "Restore"
+    restore_dir.mkdir(parents=True)
+    (restore_dir / "BuildManifest.plist").write_text("<plist/>", encoding="utf-8")
+
+    monkeypatch.setattr(ios_bridge, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(ios_bridge, "_find_tool_binary", lambda names: "ios.exe")
+    monkeypatch.setattr(
+        ios_bridge,
+        "_usbmuxd_list_devices_sync",
+        lambda timeout=2.5: [{"DeviceID": 2, "Properties": {"ConnectionType": "USB", "DeviceID": 2, "SerialNumber": "00008101001869990283001E"}}],
+    )
+
+    async def _fake_cli(cmd, timeout=8.0):
+        if len(cmd) >= 3 and cmd[1] == "image" and cmd[2] == "list":
+            return 0, '{"level":"INFO","msg":"none"}', ""
+        if len(cmd) >= 3 and cmd[1] == "image" and cmd[2] == "auto":
+            # 故意包含 personalized 字样，验证不再被错误当成已挂载成功
+            return 1, "", 'err="MountImage: personalized image x509: certificate signed by unknown authority"'
+        return 0, "", ""
+
+    monkeypatch.setattr(ios_bridge, "_run_cli", _fake_cli)
+
+    fallback_calls = []
+
+    def _fake_mount(udid, rdir, dev_id, ca_bundle=None):
+        fallback_calls.append((udid, rdir, dev_id))
+        return {"ok": True, "message": "开发者镜像 (DDI) 已挂载就绪 (内置 Apple TSS 通道)"}
+
+    monkeypatch.setattr(ios_bridge, "mount_personalized_ddi_sync", _fake_mount)
+
+    res = asyncio.run(ios_hub.ensure_ddi_mounted("00008101001869990283001E"))
+    assert res["ok"] is True
+    assert len(fallback_calls) == 1
+    assert fallback_calls[0][1] == restore_dir
+    assert fallback_calls[0][2] == 2

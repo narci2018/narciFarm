@@ -23,6 +23,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import uuid
@@ -38,6 +39,7 @@ from PIL import Image
 from . import db
 from .config import BASE_DIR, DATA_DIR, WRITABLE_DIR
 from .events import bus
+from .ios_ddi import find_restore_dir, mount_personalized_ddi_sync
 
 PREFIX = "ios:"
 
@@ -772,6 +774,7 @@ class IosSession:
         self._last_snap_at: float = 0.0
         self._managed_procs: list[subprocess.Popen] = []
         self._allocated_ports: set[int] = set()
+        self._temp_log_paths: list[str] = []
         self.closed = False
 
     def meta_record(self) -> dict[str, Any]:
@@ -1287,9 +1290,11 @@ class IosSession:
                 await self._stream_task
             self._stream_task = None
 
-    def attach_managed_process(self, proc: subprocess.Popen, ports: set[int]) -> None:
+    def attach_managed_process(self, proc: subprocess.Popen, ports: set[int], log_paths: Optional[list[str]] = None) -> None:
         self._managed_procs.append(proc)
         self._allocated_ports.update(ports)
+        if log_paths:
+            self._temp_log_paths.extend(log_paths)
 
     async def close(self) -> None:
         self.closed = True
@@ -1304,6 +1309,10 @@ class IosSession:
                 proc.terminate()
         self._managed_procs.clear()
         self._allocated_ports.clear()
+        for lp in self._temp_log_paths:
+            with contextlib.suppress(OSError):
+                os.unlink(lp)
+        self._temp_log_paths.clear()
         with contextlib.suppress(Exception):
             await self._client.aclose()
 
@@ -1481,16 +1490,40 @@ class IosHub:
         if not go_ios:
             raise IosBridgeError("未找到 go-ios")
         go_udid = _format_go_ios_udid(udid)
+
+        # 快速检查是否已挂载 DDI
+        lrc, lout, lerr = await _run_cli([go_ios, "image", "list", f"--udid={go_udid}"], timeout=5.0)
+        list_comb = f"{lout}\n{lerr}".strip()
+        if lrc == 0 and list_comb and not re.search(r'"msg"\s*:\s*"none"|\bnone\b', list_comb, re.IGNORECASE):
+            return {"ok": True, "already_mounted": True, "message": "开发者镜像 (DDI) 已挂载就绪"}
+
         ddi_dir = DATA_DIR / "ddi"
         ddi_dir.mkdir(parents=True, exist_ok=True)
         rc, out, err = await _run_cli(
             [go_ios, "image", "auto", f"--basedir={ddi_dir}", f"--udid={go_udid}"],
-            timeout=90.0,
+            timeout=240.0,
         )
         combined = f"{out}\n{err}".strip()
-        if rc == 0 or "already mounted" in combined.lower() or "personalized" in combined.lower():
+        if rc == 0 or "already mounted" in combined.lower():
             return {"ok": True, "message": "开发者镜像 (DDI) 已挂载就绪"}
-        raise IosBridgeError(f"挂载开发者镜像 (DDI) 失败: {combined[:240]}")
+
+        # Windows 缺少 Apple Root CA 时，go-ios 对 gs.apple.com 校验会失败；若本地已下载 DDI 目录则走内置 Python TSS+挂载兜底
+        restore_dir = find_restore_dir(ddi_dir)
+        if restore_dir is not None:
+            mux_id = await _resolve_usbmuxd_device_id(udid)
+            if mux_id:
+                try:
+                    res = await asyncio.to_thread(mount_personalized_ddi_sync, udid, restore_dir, int(mux_id))
+                    bus.info(f"iPhone ({go_udid}) 开发者镜像 DDI 已通过内置 Apple TSS 通道挂载完成")
+                    return res
+                except Exception as fallback_err:
+                    msg = str(fallback_err)
+                    if "devicelocked" in msg.lower():
+                        raise IosBridgeError("挂载开发者镜像 (DDI) 失败：手机当前处于锁屏状态，请先解锁 iPhone 屏幕后重试") from fallback_err
+                    raise IosBridgeError(
+                        f"挂载开发者镜像 (DDI) 失败: go-ios={combined[-240:]}; 内置通道={msg}"
+                    ) from fallback_err
+        raise IosBridgeError(f"挂载开发者镜像 (DDI) 失败: {combined[-360:]}")
 
     async def prepare_ios_device(self, udid: str) -> dict[str, Any]:
         """一键准备 iOS 设备运行环境：校验配对 -> 启动 iOS17/18 隧道 -> 挂载 DDI -> 检查开发者模式。"""
@@ -1513,8 +1546,11 @@ class IosHub:
         devmode_enabled: Optional[bool] = None
         drc, dout, _ = await _run_cli([go_ios, "devmode", "get", f"--udid={go_udid}"], timeout=5.0)
         djson = _parse_json_lines(dout) if drc == 0 else None
-        if isinstance(djson, dict) and "enabled" in djson:
-            devmode_enabled = bool(djson["enabled"])
+        if isinstance(djson, dict):
+            if "DeveloperModeEnabled" in djson:
+                devmode_enabled = bool(djson["DeveloperModeEnabled"])
+            elif "enabled" in djson:
+                devmode_enabled = bool(djson["enabled"])
 
         tip = "环境已准备完成（隧道与开发者镜像均已就绪）"
         if devmode_enabled is False:
@@ -1529,6 +1565,20 @@ class IosHub:
             "message": tip,
         }
 
+    @staticmethod
+    def _format_runwda_exit_error(log_text: str) -> str:
+        tail = log_text.strip()[-600:]
+        low = log_text.lower()
+        if "untrusted" in low or "not verified" in low or "code signature" in low or "profile" in low and "trust" in low:
+            hint = "签名证书尚未在手机上受信任：请打开手机「设置 -> 通用 -> VPN与设备管理」点击开发者证书并点「信任」，然后重试。"
+        elif "developer mode" in low:
+            hint = "手机尚未开启「开发者模式」：请打开「设置 -> 隐私与安全性 -> 开发者模式」开启并重启后重试。"
+        elif "testmanagerd" in low or "developer disk image" in low:
+            hint = "开发者镜像 (DDI) 未正确挂载或状态失效，请重插 USB 线或先点「准备隧道/镜像」后重试。"
+        else:
+            hint = "WDA 进程启动后提前退出，请确认已在手机信任签名证书并开启「开发者模式」。"
+        return f"{hint}\n{tail}" if tail else hint
+
     async def attach_usb(self, udid: str, start_wda: bool = False) -> IosSession:
         tc = detect_toolchains()
         used = self.used_ports()
@@ -1538,6 +1588,8 @@ class IosHub:
         used.add(mjpeg_port)
 
         procs: list[subprocess.Popen] = []
+        wda_proc: Optional[subprocess.Popen] = None
+        wda_log_path: Optional[str] = None
         kwargs: dict[str, Any] = {
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
@@ -1574,12 +1626,23 @@ class IosHub:
                                 wda_bid = m.group(1)
                     if not wda_bid:
                         raise IosBridgeError("手机尚未安装已签名的 WebDriverAgentRunner App，请先在下方登录 Apple ID 点「一键签名并安装 WDA」")
-                    procs.append(subprocess.Popen([
-                        tc["go_ios"], "runwda", f"--udid={go_udid}",
-                        f"--bundleid={wda_bid}",
-                        f"--testrunnerbundleid={wda_bid}",
-                        "--xctestconfig=WebDriverAgentRunner.xctest",
-                    ], **kwargs))
+
+                    with tempfile.NamedTemporaryFile("wb", prefix="narci_wda_", suffix=".log", delete=False) as tf:
+                        wda_log_path = tf.name
+                    wda_log_f = open(wda_log_path, "wb")
+                    wda_kwargs: dict[str, Any] = {"stdout": wda_log_f, "stderr": subprocess.STDOUT}
+                    if os.name == "nt":
+                        wda_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    try:
+                        wda_proc = subprocess.Popen([
+                            tc["go_ios"], "runwda", f"--udid={go_udid}",
+                            f"--bundleid={wda_bid}",
+                            f"--testrunnerbundleid={wda_bid}",
+                            "--xctestconfig=WebDriverAgentRunner.xctest",
+                        ], **wda_kwargs)
+                    finally:
+                        wda_log_f.close()
+                    procs.append(wda_proc)
                 procs.append(subprocess.Popen([tc["go_ios"], "forward", f"--udid={go_udid}", str(wda_port), "8100"], **kwargs))
                 procs.append(subprocess.Popen([tc["go_ios"], "forward", f"--udid={go_udid}", str(mjpeg_port), "9100"], **kwargs))
             elif tc["tidevice"]:
@@ -1600,10 +1663,15 @@ class IosHub:
                 raise IosBridgeError("未检测到 go-ios / tidevice / pymobiledevice3 / iproxy 工具，无法建立 USB 转发")
 
             # 等待转发及 WDA 就绪
-            deadline = time.time() + (14.0 if start_wda else 5.0)
+            deadline = time.time() + (25.0 if start_wda else 5.0)
             last_err: Optional[Exception] = None
             while time.time() < deadline:
                 await asyncio.sleep(0.6)
+                if wda_proc is not None and wda_proc.poll() is not None:
+                    log_txt = ""
+                    if wda_log_path and Path(wda_log_path).is_file():
+                        log_txt = Path(wda_log_path).read_text("utf-8", errors="replace")
+                    raise IosBridgeError(self._format_runwda_exit_error(log_txt))
                 try:
                     sess = await self.connect(
                         f"http://127.0.0.1:{wda_port}",
@@ -1612,16 +1680,26 @@ class IosHub:
                         udid=udid,
                         persist=False,
                     )
+                    log_paths = [wda_log_path] if wda_log_path else []
                     for p in procs:
-                        sess.attach_managed_process(p, {wda_port, mjpeg_port})
+                        sess.attach_managed_process(p, {wda_port, mjpeg_port}, log_paths=log_paths)
+                        log_paths = []
                     return sess
                 except Exception as e:
                     last_err = e
-            raise IosBridgeError(f"USB 转发已建立 (:{wda_port}/:{mjpeg_port}) 但 WDA 未就绪: {last_err}")
+            extra_log = ""
+            if wda_log_path and Path(wda_log_path).is_file():
+                tail = Path(wda_log_path).read_text("utf-8", errors="replace").strip()[-400:]
+                if tail:
+                    extra_log = f"\nWDA 日志: {tail}"
+            raise IosBridgeError(f"USB 转发已建立 (:{wda_port}/:{mjpeg_port}) 但 WDA 未就绪: {last_err}{extra_log}")
         except Exception:
             for p in procs:
                 with contextlib.suppress(Exception):
                     p.terminate()
+            if wda_log_path:
+                with contextlib.suppress(OSError):
+                    os.unlink(wda_log_path)
             raise
 
     async def scan_lan(self, hosts: list[str], timeout: float = 1.0) -> list[dict[str, Any]]:
