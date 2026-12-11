@@ -64,6 +64,34 @@ def normalize_serial(raw_id: str) -> str:
     return f"{PREFIX}{safe}"
 
 
+def _format_apple_udid(udid: str) -> str:
+    """将现代 24 位无连字符 UDID 归一化为 Apple/usbmuxd 标准 XXXXXXXX-XXXXXXXXXXXXXXXX 格式。"""
+    clean = str(udid or "").strip()
+    if re.fullmatch(r"[0-9A-Fa-f]{24}", clean):
+        return f"{clean[:8]}-{clean[8:]}"
+    return clean
+
+
+def _format_go_ios_udid(udid: str) -> str:
+    """将带连字符的 25 位现代 Apple UDID 转为 go-ios 要求的 24 位无连字符格式。"""
+    clean = str(udid or "").strip()
+    if re.fullmatch(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}", clean):
+        return f"{clean[:8]}{clean[9:]}"
+    return clean
+
+
+async def _resolve_apple_udid(udid: str) -> str:
+    """优先从 go-ios info 读取权威 UniqueDeviceID（含连字符），不可用时按格式推断。"""
+    fallback = _format_apple_udid(udid)
+    go_ios = _find_tool_binary(("ios.exe", "ios"))
+    if go_ios:
+        irc, iout, _ = await _run_cli([go_ios, "info", f"--udid={_format_go_ios_udid(udid)}"], timeout=3.0)
+        info = _parse_json_lines(iout) if irc == 0 else None
+        if isinstance(info, dict) and info.get("UniqueDeviceID"):
+            return str(info["UniqueDeviceID"]).strip()
+    return fallback
+
+
 def _default_mjpeg_url(base_url: str, protocol: str) -> str:
     parsed = urllib.parse.urlsplit(base_url)
     host = parsed.hostname or "127.0.0.1"
@@ -578,19 +606,21 @@ async def discover_usb_devices() -> list[dict[str, Any]]:
 async def pair_usb_device(udid: str) -> dict[str, Any]:
     """向 USB 连接的 iPhone 触发“信任此电脑”配对弹窗并校验配对结果。"""
     tc = detect_toolchains()
+    go_udid = _format_go_ios_udid(udid)
+    apple_udid = _format_apple_udid(udid)
     if tc["go_ios"]:
-        cmd = [tc["go_ios"], "pair", f"--udid={udid}"]
+        cmd = [tc["go_ios"], "pair", f"--udid={go_udid}"]
     elif tc["tidevice"]:
         base = [sys.executable, "-m", "tidevice"] if _python_module_exists("tidevice") else ["tidevice"]
-        cmd = base + ["-u", udid, "pair"]
+        cmd = base + ["-u", apple_udid, "pair"]
     elif tc["pymobiledevice3"]:
         base = [sys.executable, "-m", "pymobiledevice3"] if _python_module_exists("pymobiledevice3") else ["pymobiledevice3"]
-        cmd = base + ["lockdown", "pair", "--udid", udid]
+        cmd = base + ["lockdown", "pair", "--udid", apple_udid]
     elif tc["idevice_id"]:
         idevicepair = _find_tool_binary(("idevicepair.exe", "idevicepair"))
         if not idevicepair:
             raise IosBridgeError("未找到配对命令工具 (go-ios / tidevice / pymobiledevice3 / idevicepair)")
-        cmd = [idevicepair, "-u", udid, "pair"]
+        cmd = [idevicepair, "-u", apple_udid, "pair"]
     else:
         raise IosBridgeError("未检测到可用 iOS 工具链")
 
@@ -1364,10 +1394,11 @@ class IosHub:
         go_ios = _find_tool_binary(("ios.exe", "ios"))
         if not go_ios:
             raise IosBridgeError("未找到 go-ios")
+        go_udid = _format_go_ios_udid(udid)
         ddi_dir = DATA_DIR / "ddi"
         ddi_dir.mkdir(parents=True, exist_ok=True)
         rc, out, err = await _run_cli(
-            [go_ios, "image", "auto", f"--basedir={ddi_dir}", f"--udid={udid}"],
+            [go_ios, "image", "auto", f"--basedir={ddi_dir}", f"--udid={go_udid}"],
             timeout=90.0,
         )
         combined = f"{out}\n{err}".strip()
@@ -1380,7 +1411,8 @@ class IosHub:
         go_ios = _find_tool_binary(("ios.exe", "ios"))
         if not go_ios:
             raise IosBridgeError("未找到 go-ios")
-        irc, iout, _ = await _run_cli([go_ios, "info", f"--udid={udid}"], timeout=4.0)
+        go_udid = _format_go_ios_udid(udid)
+        irc, iout, _ = await _run_cli([go_ios, "info", f"--udid={go_udid}"], timeout=4.0)
         if irc != 0:
             raise IosBridgeError("该 iPhone 尚未信任配对，请先解锁手机点「触发信任配对」")
         info = _parse_json_lines(iout) or {}
@@ -1390,10 +1422,10 @@ class IosHub:
         tunnel_res: dict[str, Any] = {"ok": True, "skipped": major < 17}
         if major >= 17:
             tunnel_res = await self.ensure_ios17_tunnel()
-        ddi_res = await self.ensure_ddi_mounted(udid)
+        ddi_res = await self.ensure_ddi_mounted(go_udid)
 
         devmode_enabled: Optional[bool] = None
-        drc, dout, _ = await _run_cli([go_ios, "devmode", "get", f"--udid={udid}"], timeout=5.0)
+        drc, dout, _ = await _run_cli([go_ios, "devmode", "get", f"--udid={go_udid}"], timeout=5.0)
         djson = _parse_json_lines(dout) if drc == 0 else None
         if isinstance(djson, dict) and "enabled" in djson:
             devmode_enabled = bool(djson["enabled"])
@@ -1428,8 +1460,10 @@ class IosHub:
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
         try:
+            go_udid = _format_go_ios_udid(udid)
+            apple_udid = _format_apple_udid(udid)
             if tc["go_ios"]:
-                irc, iout, _ierr = await _run_cli([tc["go_ios"], "info", f"--udid={udid}"], timeout=4.0)
+                irc, iout, _ierr = await _run_cli([tc["go_ios"], "info", f"--udid={go_udid}"], timeout=4.0)
                 if irc != 0:
                     raise IosBridgeError("该 iPhone 尚未信任此电脑，请先解锁手机点击「触发信任配对」并在手机屏幕点「信任」")
                 info = _parse_json_lines(iout) or {}
@@ -1437,8 +1471,8 @@ class IosHub:
                 if start_wda:
                     if ios_major >= 17:
                         await self.ensure_ios17_tunnel()
-                    await self.ensure_ddi_mounted(udid)
-                    arc, aout, _ = await _run_cli([tc["go_ios"], "apps", f"--udid={udid}"], timeout=8.0)
+                    await self.ensure_ddi_mounted(go_udid)
+                    arc, aout, _ = await _run_cli([tc["go_ios"], "apps", f"--udid={go_udid}"], timeout=8.0)
                     wda_bid = ""
                     if arc == 0 and aout:
                         parsed_apps = _parse_json_lines(aout)
@@ -1455,27 +1489,27 @@ class IosHub:
                     if not wda_bid:
                         raise IosBridgeError("手机尚未安装已签名的 WebDriverAgentRunner App，请先在下方登录 Apple ID 点「一键签名并安装 WDA」")
                     procs.append(subprocess.Popen([
-                        tc["go_ios"], "runwda", f"--udid={udid}",
+                        tc["go_ios"], "runwda", f"--udid={go_udid}",
                         f"--bundleid={wda_bid}",
                         f"--testrunnerbundleid={wda_bid}",
                         "--xctestconfig=WebDriverAgentRunner.xctest",
                     ], **kwargs))
-                procs.append(subprocess.Popen([tc["go_ios"], "forward", f"--udid={udid}", str(wda_port), "8100"], **kwargs))
-                procs.append(subprocess.Popen([tc["go_ios"], "forward", f"--udid={udid}", str(mjpeg_port), "9100"], **kwargs))
+                procs.append(subprocess.Popen([tc["go_ios"], "forward", f"--udid={go_udid}", str(wda_port), "8100"], **kwargs))
+                procs.append(subprocess.Popen([tc["go_ios"], "forward", f"--udid={go_udid}", str(mjpeg_port), "9100"], **kwargs))
             elif tc["tidevice"]:
                 base_cmd = [sys.executable, "-m", "tidevice"] if _python_module_exists("tidevice") else ["tidevice"]
                 if start_wda:
-                    procs.append(subprocess.Popen(base_cmd + ["-u", udid, "wdaproxy", "-p", str(wda_port)], **kwargs))
+                    procs.append(subprocess.Popen(base_cmd + ["-u", apple_udid, "wdaproxy", "-p", str(wda_port)], **kwargs))
                 else:
-                    procs.append(subprocess.Popen(base_cmd + ["-u", udid, "relay", str(wda_port), "8100"], **kwargs))
-                procs.append(subprocess.Popen(base_cmd + ["-u", udid, "relay", str(mjpeg_port), "9100"], **kwargs))
+                    procs.append(subprocess.Popen(base_cmd + ["-u", apple_udid, "relay", str(wda_port), "8100"], **kwargs))
+                procs.append(subprocess.Popen(base_cmd + ["-u", apple_udid, "relay", str(mjpeg_port), "9100"], **kwargs))
             elif tc["pymobiledevice3"]:
                 base_cmd = [sys.executable, "-m", "pymobiledevice3"] if _python_module_exists("pymobiledevice3") else ["pymobiledevice3"]
-                procs.append(subprocess.Popen(base_cmd + ["usbmux", "forward", "--serial", udid, str(wda_port), "8100"], **kwargs))
-                procs.append(subprocess.Popen(base_cmd + ["usbmux", "forward", "--serial", udid, str(mjpeg_port), "9100"], **kwargs))
+                procs.append(subprocess.Popen(base_cmd + ["usbmux", "forward", "--serial", apple_udid, str(wda_port), "8100"], **kwargs))
+                procs.append(subprocess.Popen(base_cmd + ["usbmux", "forward", "--serial", apple_udid, str(mjpeg_port), "9100"], **kwargs))
             elif tc["iproxy"]:
-                procs.append(subprocess.Popen([tc["iproxy"], "-u", udid, str(wda_port), "8100"], **kwargs))
-                procs.append(subprocess.Popen([tc["iproxy"], "-u", udid, str(mjpeg_port), "9100"], **kwargs))
+                procs.append(subprocess.Popen([tc["iproxy"], "-u", apple_udid, str(wda_port), "8100"], **kwargs))
+                procs.append(subprocess.Popen([tc["iproxy"], "-u", apple_udid, str(mjpeg_port), "9100"], **kwargs))
             else:
                 raise IosBridgeError("未检测到 go-ios / tidevice / pymobiledevice3 / iproxy 工具，无法建立 USB 转发")
 
@@ -1802,12 +1836,13 @@ class IosSignerManager:
         if not accts.get("selected"):
             raise IosBridgeError("请先在下方登录 Apple ID（免费个人账号即可），再执行签名安装")
 
+        target_udid = await _resolve_apple_udid(udid)
         cmd = [
             plume, "sign",
             "-p", ipa,
             "--apple-id",
             "--register-and-install",
-            "--udid", udid,
+            "--udid", target_udid,
         ]
         if custom_bundle_id.strip():
             cmd += ["--custom-identifier", custom_bundle_id.strip()]
@@ -1832,20 +1867,25 @@ class IosSignerManager:
 
         txt = out.decode("utf-8", "replace")
         if proc.returncode == 0:
-            bus.info(f"WDA 免费签名安装成功 -> iPhone ({udid})")
+            bus.info(f"WDA 免费签名安装成功 -> iPhone ({target_udid})")
             return {
                 "ok": True,
-                "udid": udid,
+                "udid": target_udid,
                 "ipa": ipa,
                 "message": "WDA 已签名并安装到手机！请打开手机「设置 -> 通用 -> VPN与设备管理」信任证书，确认「开发者模式」已开启，即可点「USB 转发并接入」。",
             }
+        raw_tail = txt.strip()[-800:]
         low = txt.lower()
-        if "maximum number of installed" in low or "max" in low and "apps" in low:
-            hint = "免费 Apple ID 同一设备最多同时侧载 3 个应用，请先删除手机上其他自签应用后重试"
+        if "maximum number of installed" in low or ("max" in low and "apps" in low):
+            hint = f"免费 Apple ID 同一设备最多同时侧载 3 个应用，请先删除手机上其他自签应用后重试。\n{raw_tail}"
+        elif "device id" in low and "not found" in low:
+            hint = f"未检测到匹配的 USB iPhone（请确认数据线已连接、已解锁手机并完成「信任此电脑」配对后重试）。\n{raw_tail}"
+        elif "developer mode" in low:
+            hint = f"请先在手机「设置 -> 隐私与安全性 -> 开发者模式」开启开发者模式并重启手机后重试。\n{raw_tail}"
         elif "no account selected" in low or "login" in low:
-            hint = "Apple ID 会话失效，请重新登录 Apple ID"
+            hint = f"Apple ID 会话失效，请重新登录 Apple ID。\n{raw_tail}"
         else:
-            hint = f"签名安装失败: {txt.strip()[-320:]}"
+            hint = f"签名安装失败: {raw_tail}"
         raise IosBridgeError(hint)
 
     async def close_all(self) -> None:

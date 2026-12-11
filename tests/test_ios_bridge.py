@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import narci.main as nm
-from narci import adb
+from narci import adb, ios_bridge
 from narci.ios_bridge import IosSession, _wda_xml_to_narci, ios_hub
 
 
@@ -491,6 +491,8 @@ def test_prepare_ios18_device_and_builtin_signer_endpoints(api, monkeypatch, tmp
         def kill(self) -> None:
             self.returncode = -9
 
+    sign_cmds: list[tuple] = []
+
     async def _fake_exec(*args, **kwargs):
         sub = args[1] if len(args) > 1 else ""
         if sub == "account" and len(args) > 2:
@@ -511,6 +513,7 @@ def test_prepare_ios18_device_and_builtin_signer_endpoints(api, monkeypatch, tmp
                 logged_in["email"] = None
                 return _FakeProc([b"Logged out.\n"], 0)
         if sub == "sign":
+            sign_cmds.append(args)
             return _FakeProc([b"Signing...\nInstallation complete!\n"], 0)
         return _FakeProc([b""], 0)
 
@@ -530,8 +533,26 @@ def test_prepare_ios18_device_and_builtin_signer_endpoints(api, monkeypatch, tmp
     a1 = tc.get("/api/ios/apple_accounts", headers=headers).json()
     assert a1["selected"] == "test@icloud.com"
 
-    s1 = tc.post("/api/ios/sign_install_wda", json={"udid": "UDID-IOS18"}, headers=headers)
+    # 验证 go-ios 返回的 24 位无连字符 UDID 会自动转换为 plumesign 所需的带连字符标准 UDID
+    s1 = tc.post("/api/ios/sign_install_wda", json={"udid": "00008101001869990283001E"}, headers=headers)
     assert s1.status_code == 200 and s1.json()["ok"] is True
+    assert s1.json()["udid"] == "00008101-001869990283001E"
+    assert sign_cmds and "--udid" in sign_cmds[-1]
+    uid_idx = sign_cmds[-1].index("--udid")
+    assert sign_cmds[-1][uid_idx + 1] == "00008101-001869990283001E"
 
     lo = tc.post("/api/ios/apple_logout", headers=headers)
     assert lo.status_code == 200 and lo.json()["ok"] is True
+
+
+def test_ios_udid_format_helpers():
+    # 24 位现代 Apple UDID 双向归一化
+    assert ios_bridge._format_apple_udid("00008101001869990283001E") == "00008101-001869990283001E"
+    assert ios_bridge._format_go_ios_udid("00008101-001869990283001E") == "00008101001869990283001E"
+    # 已经是标准格式保持幂等
+    assert ios_bridge._format_apple_udid("00008101-001869990283001E") == "00008101-001869990283001E"
+    assert ios_bridge._format_go_ios_udid("00008101001869990283001E") == "00008101001869990283001E"
+    # 40 位传统 SHA1 UDID 保持原样不变
+    legacy = "4e8d3b9e2a1f7c6b0d5a4e3f2a1b0c9d8e7f6a5b"
+    assert ios_bridge._format_apple_udid(legacy) == legacy
+    assert ios_bridge._format_go_ios_udid(legacy) == legacy
