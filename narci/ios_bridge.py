@@ -421,8 +421,119 @@ def _find_ios_asset(filename: str) -> Optional[str]:
     return None
 
 
+def _is_dsym_entry(arcname: str) -> bool:
+    return any(part.lower().endswith(".dsym") for part in arcname.split("/")[:-1])
+
+
+def _write_zip_entry(dst: zipfile.ZipFile, arcname: str, data: bytes, src_info: zipfile.ZipInfo) -> None:
+    zi = zipfile.ZipInfo(arcname, date_time=src_info.date_time)
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    zi.external_attr = src_info.external_attr
+    dst.writestr(zi, data)
+
+
+def _find_xctest_prefixes(ipa_path: str) -> list[str]:
+    """查找 IPA 内 PlugIns/*.xctest/ 路径前缀（过滤 .dSYM）。"""
+    prefixes: set[str] = set()
+    try:
+        with zipfile.ZipFile(ipa_path, "r") as zf:
+            for name in zf.namelist():
+                m = re.match(r"^(Payload/[^/]+\.app/PlugIns/([^/]+\.xctest)/)", name)
+                if m and not _is_dsym_entry(name):
+                    prefixes.add(m.group(1))
+    except (OSError, zipfile.BadZipFile):
+        return []
+    return sorted(prefixes)
+
+
+def _xctest_to_framework_prefix(prefix: str) -> str:
+    return f"{prefix[:-len('.xctest/')]}.framework/"
+
+
+def _xctest_hoist_target(arcname: str, prefix: str) -> str:
+    """将 .xctest/Frameworks/... 提升到外层 .app/Frameworks/...，避免二签重签嵌套库破坏 CodeResources。"""
+    app_prefix = prefix.split("PlugIns/", 1)[0]
+    fw_sub = f"{prefix}Frameworks/"
+    if arcname.startswith(fw_sub):
+        return f"{app_prefix}Frameworks/{arcname[len(fw_sub):]}"
+    if arcname.startswith(prefix):
+        return f"{_xctest_to_framework_prefix(prefix)}{arcname[len(prefix):]}"
+    return arcname
+
+
+def _build_xctest_pass1_ipa(src_ipa: str, dst_ipa: Path, xctest_prefixes: list[str]) -> None:
+    """第 1 阶段 IPA：剥离 .dSYM、提升嵌套 Frameworks，并将 .xctest 重命名为 .framework 以触发 plumesign 签名。"""
+    dst_ipa.parent.mkdir(parents=True, exist_ok=True)
+    written: set[str] = set()
+    with zipfile.ZipFile(src_ipa, "r") as src, zipfile.ZipFile(dst_ipa, "w", zipfile.ZIP_DEFLATED) as dst:
+        for info in src.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename.lstrip("/")
+            if _is_dsym_entry(name):
+                continue
+            out_name = name
+            for px in xctest_prefixes:
+                if name.startswith(px):
+                    out_name = _xctest_hoist_target(name, px)
+                    break
+            if out_name in written:
+                continue
+            written.add(out_name)
+            _write_zip_entry(dst, out_name, src.read(info.filename), info)
+
+
+def _build_xctest_pass2_ipa(orig_ipa: str, pass1_signed_ipa: str, dst_ipa: Path, xctest_prefixes: list[str]) -> None:
+    """第 2 阶段 IPA：保留原始外层 Info.plist、注入第 1 阶段已签名的 .xctest（还原后缀）与提升的 Frameworks。"""
+    dst_ipa.parent.mkdir(parents=True, exist_ok=True)
+    written: set[str] = set()
+    fw_map = {_xctest_to_framework_prefix(px): px for px in xctest_prefixes}
+    with (
+        zipfile.ZipFile(orig_ipa, "r") as orig,
+        zipfile.ZipFile(pass1_signed_ipa, "r") as signed,
+        zipfile.ZipFile(dst_ipa, "w", zipfile.ZIP_DEFLATED) as dst,
+    ):
+        # 1) 写入第 1 阶段已签名的 .framework 内容，还原回 PlugIns/*.xctest/
+        for info in signed.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename.lstrip("/")
+            if _is_dsym_entry(name):
+                continue
+            for fw_px, xct_px in fw_map.items():
+                if name.startswith(fw_px):
+                    out_name = f"{xct_px}{name[len(fw_px):]}"
+                    if out_name not in written:
+                        written.add(out_name)
+                        _write_zip_entry(dst, out_name, signed.read(info.filename), info)
+                    break
+
+        # 2) 写入原始 IPA 中的外层 .app 资源、Info.plist 以及从 .xctest/Frameworks 提升上来的库
+        for info in orig.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename.lstrip("/")
+            if _is_dsym_entry(name):
+                continue
+            out_name = name
+            skip = False
+            for px in xctest_prefixes:
+                if name.startswith(px):
+                    fw_sub = f"{px}Frameworks/"
+                    if name.startswith(fw_sub):
+                        app_prefix = px.split("PlugIns/", 1)[0]
+                        out_name = f"{app_prefix}Frameworks/{name[len(fw_sub):]}"
+                    else:
+                        skip = True
+                    break
+            if skip or out_name in written:
+                continue
+            written.add(out_name)
+            _write_zip_entry(dst, out_name, orig.read(info.filename), info)
+
+
 def _repackage_wda_zip_to_ipa(zip_bytes: bytes, dest_ipa: Path) -> int:
-    """将 Appium 官方 WebDriverAgentRunner-Runner.zip 封装为标准 Payload/.../*.ipa。"""
+    """将 Appium 官方 WebDriverAgentRunner-Runner.zip 封装为标准 Payload/.../*.ipa（过滤 .dSYM 调试符号）。"""
     dest_ipa.parent.mkdir(parents=True, exist_ok=True)
     count = 0
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as src, zipfile.ZipFile(dest_ipa, "w", zipfile.ZIP_DEFLATED) as dst:
@@ -431,7 +542,9 @@ def _repackage_wda_zip_to_ipa(zip_bytes: bytes, dest_ipa: Path) -> int:
                 continue
             name = info.filename.lstrip("/")
             arcname = name if name.startswith("Payload/") else f"Payload/{name}"
-            dst.writestr(arcname, src.read(info.filename))
+            if _is_dsym_entry(arcname):
+                continue
+            _write_zip_entry(dst, arcname, src.read(info.filename), info)
             count += 1
     if count == 0:
         raise IosBridgeError("WebDriverAgentRunner 压缩包内无有效文件")
@@ -1569,11 +1682,13 @@ class IosHub:
     def _format_runwda_exit_error(log_text: str) -> str:
         tail = log_text.strip()[-600:]
         low = log_text.lower()
-        if "untrusted" in low or "not verified" in low or "code signature" in low or "profile" in low and "trust" in low:
+        if "error code: 103" in low or "failed to load the test bundle" in low:
+            hint = "WDA 测试包 (.xctest) 签名不完整或失效，请重新点击下方「一键签名并安装 WDA」重签安装后再试。"
+        elif "untrusted" in low or "not verified" in low or "code signature" in low or ("profile" in low and "trust" in low):
             hint = "签名证书尚未在手机上受信任：请打开手机「设置 -> 通用 -> VPN与设备管理」点击开发者证书并点「信任」，然后重试。"
         elif "developer mode" in low:
             hint = "手机尚未开启「开发者模式」：请打开「设置 -> 隐私与安全性 -> 开发者模式」开启并重启后重试。"
-        elif "testmanagerd" in low or "developer disk image" in low:
+        elif "not available in rsd" in low or "developer disk image" in low:
             hint = "开发者镜像 (DDI) 未正确挂载或状态失效，请重插 USB 线或先点「准备隧道/镜像」后重试。"
         else:
             hint = "WDA 进程启动后提前退出，请确认已在手机信任签名证书并开启「开发者模式」。"
@@ -1987,6 +2102,39 @@ class IosSignerManager:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
         return {"ok": (proc.returncode == 0), "message": out.decode("utf-8", "replace").strip() or "已退出当前 Apple ID"}
 
+    @staticmethod
+    def _format_plumesign_error(txt: str) -> str:
+        raw_tail = txt.strip()[-800:]
+        low = txt.lower()
+        if "maximum number of installed" in low or ("max" in low and "apps" in low):
+            return f"免费 Apple ID 同一设备最多同时侧载 3 个应用，请先删除手机上其他自签应用后重试。\n{raw_tail}"
+        if "device id" in low and "not found" in low:
+            return f"未检测到匹配的 USB iPhone（请确认数据线已连接、已解锁手机并完成「信任此电脑」配对后重试）。\n{raw_tail}"
+        if "developer mode" in low:
+            return f"请先在手机「设置 -> 隐私与安全性 -> 开发者模式」开启开发者模式并重启手机后重试。\n{raw_tail}"
+        if "no account selected" in low or "login" in low:
+            return f"Apple ID 会话失效，请重新登录 Apple ID。\n{raw_tail}"
+        return f"签名安装失败: {raw_tail}"
+
+    async def _run_plume_cmd(self, cmd: list[str], timeout: float = 180.0) -> tuple[int, str]:
+        kwargs: dict[str, Any] = {"env": self._plume_env()}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            **kwargs,
+        )
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError as e:
+            with contextlib.suppress(Exception):
+                proc.kill()
+            raise IosBridgeError("签名与安装超时（超过 180 秒），请检查网络与 USB 连接") from e
+        return (proc.returncode if proc.returncode is not None else -1), out.decode("utf-8", "replace")
+
     async def sign_and_install_wda(self, udid: str, ipa_path: str = "", custom_bundle_id: str = "") -> dict[str, Any]:
         plume = _find_tool_binary(("plumesign.exe", "plumesign"))
         if not plume:
@@ -2007,64 +2155,64 @@ class IosSignerManager:
             if cand and cand not in candidates:
                 candidates.append(cand)
 
-        kwargs: dict[str, Any] = {"env": self._plume_env()}
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        xctest_prefixes = _find_xctest_prefixes(ipa)
+        stage_dir_obj: Optional[tempfile.TemporaryDirectory] = None
+        try:
+            install_ipa = ipa
+            if xctest_prefixes:
+                stage_dir_obj = tempfile.TemporaryDirectory(prefix="narci_wda_sign_")
+                stage_root = Path(stage_dir_obj.name)
+                stage1_ipa = stage_root / "stage1.ipa"
+                stage1_signed = stage_root / "stage1_signed.ipa"
+                stage2_ipa = stage_root / "stage2.ipa"
+                _build_xctest_pass1_ipa(ipa, stage1_ipa, xctest_prefixes)
 
-        last_txt = ""
-        for idx, cand_udid in enumerate(candidates):
-            cmd = [
-                plume, "sign",
-                "-p", ipa,
-                "--apple-id",
-                "--register-and-install",
-                "--udid", cand_udid,
-            ]
-            if custom_bundle_id.strip():
-                cmd += ["--custom-identifier", custom_bundle_id.strip()]
+                p1_cmd = [
+                    plume, "sign",
+                    "-p", str(stage1_ipa),
+                    "--apple-id",
+                    "-o", str(stage1_signed),
+                ]
+                if custom_bundle_id.strip():
+                    p1_cmd += ["--custom-identifier", custom_bundle_id.strip()]
+                rc1, txt1 = await self._run_plume_cmd(p1_cmd, timeout=180.0)
+                if rc1 != 0 or not stage1_signed.is_file():
+                    raise IosBridgeError(self._format_plumesign_error(txt1))
+                _build_xctest_pass2_ipa(ipa, str(stage1_signed), stage2_ipa, xctest_prefixes)
+                install_ipa = str(stage2_ipa)
 
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                **kwargs,
-            )
-            try:
-                out, _ = await asyncio.wait_for(proc.communicate(), timeout=180.0)
-            except asyncio.TimeoutError as e:
-                with contextlib.suppress(Exception):
-                    proc.kill()
-                raise IosBridgeError("签名与安装超时（超过 180 秒），请检查网络与 USB 连接") from e
+            last_txt = ""
+            for idx, cand_udid in enumerate(candidates):
+                cmd = [
+                    plume, "sign",
+                    "-p", install_ipa,
+                    "--apple-id",
+                    "--register-and-install",
+                    "--udid", cand_udid,
+                ]
+                if custom_bundle_id.strip():
+                    cmd += ["--custom-identifier", custom_bundle_id.strip()]
 
-            last_txt = out.decode("utf-8", "replace")
-            if proc.returncode == 0:
-                bus.info(f"WDA 免费签名安装成功 -> iPhone ({apple_udid}, id={cand_udid})")
-                return {
-                    "ok": True,
-                    "udid": apple_udid,
-                    "device_id": cand_udid,
-                    "ipa": ipa,
-                    "message": "WDA 已签名并安装到手机！请打开手机「设置 -> 通用 -> VPN与设备管理」信任证书，确认「开发者模式」已开启，即可点「USB 转发并接入」。",
-                }
-            low_cand = last_txt.lower()
-            if "device id" in low_cand and "not found" in low_cand and idx + 1 < len(candidates):
-                continue
-            break
+                rc, last_txt = await self._run_plume_cmd(cmd, timeout=180.0)
+                if rc == 0:
+                    bus.info(f"WDA 免费签名安装成功 -> iPhone ({apple_udid}, id={cand_udid})")
+                    return {
+                        "ok": True,
+                        "udid": apple_udid,
+                        "device_id": cand_udid,
+                        "ipa": ipa,
+                        "xctest_signed": bool(xctest_prefixes),
+                        "message": "WDA 已签名并安装到手机（含 .xctest 测试包）！请打开手机「设置 -> 通用 -> VPN与设备管理」信任证书，确认「开发者模式」已开启，即可点「USB 转发并接入」。",
+                    }
+                low_cand = last_txt.lower()
+                if "device id" in low_cand and "not found" in low_cand and idx + 1 < len(candidates):
+                    continue
+                break
 
-        raw_tail = last_txt.strip()[-800:]
-        low = last_txt.lower()
-        if "maximum number of installed" in low or ("max" in low and "apps" in low):
-            hint = f"免费 Apple ID 同一设备最多同时侧载 3 个应用，请先删除手机上其他自签应用后重试。\n{raw_tail}"
-        elif "device id" in low and "not found" in low:
-            hint = f"未检测到匹配的 USB iPhone（请确认数据线已连接、已解锁手机并完成「信任此电脑」配对后重试）。\n{raw_tail}"
-        elif "developer mode" in low:
-            hint = f"请先在手机「设置 -> 隐私与安全性 -> 开发者模式」开启开发者模式并重启手机后重试。\n{raw_tail}"
-        elif "no account selected" in low or "login" in low:
-            hint = f"Apple ID 会话失效，请重新登录 Apple ID。\n{raw_tail}"
-        else:
-            hint = f"签名安装失败: {raw_tail}"
-        raise IosBridgeError(hint)
+            raise IosBridgeError(self._format_plumesign_error(last_txt))
+        finally:
+            if stage_dir_obj is not None:
+                stage_dir_obj.cleanup()
 
     async def close_all(self) -> None:
         for entry in list(self._pending.values()):

@@ -649,3 +649,109 @@ def test_ensure_ddi_mounted_falls_back_on_windows_x509(tmp_path, monkeypatch):
     assert len(fallback_calls) == 1
     assert fallback_calls[0][1] == restore_dir
     assert fallback_calls[0][2] == 2
+
+
+def test_wda_two_pass_xctest_signing_and_error_hints(tmp_path, monkeypatch, api):
+    import zipfile
+
+    tc, headers = api
+    ipa_path = tmp_path / "WebDriverAgentRunner.ipa"
+    with zipfile.ZipFile(ipa_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("Payload/WebDriverAgentRunner-Runner.app/Info.plist", b"<plist>ORIG_OUTER</plist>")
+        zf.writestr("Payload/WebDriverAgentRunner-Runner.app/WebDriverAgentRunner-Runner", b"RUNNER_BIN")
+        zf.writestr("Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.xctest/WebDriverAgentRunner", b"XCTEST_RAW")
+        zf.writestr("Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.xctest/Info.plist", b"<plist>XCTEST_INFO</plist>")
+        zf.writestr(
+            "Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.xctest/Frameworks/WebDriverAgentLib.framework/WebDriverAgentLib",
+            b"WDALIB_BIN",
+        )
+        zf.writestr("Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.xctest.dSYM/Contents/Info.plist", b"DSYM")
+
+    monkeypatch.setattr(ios_bridge, "_find_tool_binary", lambda names: "plumesign.exe" if "plumesign" in names[0] else None)
+    monkeypatch.setattr(ios_bridge, "_find_ios_asset", lambda fn: str(ipa_path))
+    monkeypatch.setattr(
+        ios_bridge,
+        "_usbmuxd_list_devices_sync",
+        lambda timeout=2.5: [{"DeviceID": 2, "Properties": {"ConnectionType": "USB", "DeviceID": 2, "SerialNumber": "00008101001869990283001E"}}],
+    )
+
+    pass_records = []
+
+    class _Proc:
+        def __init__(self, out: bytes, rc: int = 0):
+            self._out = out
+            self.returncode = rc
+
+        async def communicate(self):
+            return self._out, b""
+
+        def kill(self):
+            self.returncode = -9
+
+    async def _fake_exec(*args, **kwargs):
+        sub = args[1] if len(args) > 1 else ""
+        if sub == "account" and len(args) > 2 and args[2] == "list":
+            return _Proc(b"[Apple] Dev test@icloud.com (selected)\n", 0)
+        if sub == "sign":
+            p_idx = args.index("-p")
+            in_ipa = args[p_idx + 1]
+            with zipfile.ZipFile(in_ipa, "r") as zf:
+                names = set(zf.namelist())
+                outer_plist = zf.read("Payload/WebDriverAgentRunner-Runner.app/Info.plist")
+                xctest_bin = zf.read(
+                    "Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.framework/WebDriverAgentRunner"
+                    if "Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.framework/WebDriverAgentRunner" in names
+                    else "Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.xctest/WebDriverAgentRunner"
+                )
+            pass_records.append((list(args), names, outer_plist, xctest_bin))
+
+            if "-o" in args and "--register-and-install" not in args:
+                out_ipa = args[args.index("-o") + 1]
+                # 验证 Pass 1：.xctest 重命名为 .framework，Frameworks 提升到外层，.dSYM 已过滤
+                assert "Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.framework/WebDriverAgentRunner" in names
+                assert "Payload/WebDriverAgentRunner-Runner.app/Frameworks/WebDriverAgentLib.framework/WebDriverAgentLib" in names
+                assert not any(".dSYM" in n for n in names)
+                assert not any(".xctest/" in n for n in names)
+                with zipfile.ZipFile(out_ipa, "w", zipfile.ZIP_DEFLATED) as outz:
+                    with zipfile.ZipFile(in_ipa, "r") as inz:
+                        for item in inz.infolist():
+                            content = inz.read(item.filename)
+                            if item.filename == "Payload/WebDriverAgentRunner-Runner.app/Info.plist":
+                                content = b"<plist>TEAM_MODIFIED_IN_PASS1</plist>"
+                            elif item.filename.endswith("PlugIns/WebDriverAgentRunner.framework/WebDriverAgentRunner"):
+                                content = b"XCTEST_SIGNED_P1"
+                            outz.writestr(item.filename, content)
+                    outz.writestr(
+                        "Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.framework/_CodeSignature/CodeResources",
+                        b"<plist>CR_P1</plist>",
+                    )
+                return _Proc(b"Signed stage1\n", 0)
+
+            # 验证 Pass 2：还原 .xctest/ 含已签名二进制和 _CodeSignature，保留原始外层 Info.plist，无残留 .framework 或 .dSYM
+            assert "Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.xctest/WebDriverAgentRunner" in names
+            assert "Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.xctest/_CodeSignature/CodeResources" in names
+            assert "Payload/WebDriverAgentRunner-Runner.app/Frameworks/WebDriverAgentLib.framework/WebDriverAgentLib" in names
+            assert not any("PlugIns/WebDriverAgentRunner.framework" in n for n in names)
+            assert not any(".dSYM" in n for n in names)
+            assert outer_plist == b"<plist>ORIG_OUTER</plist>"
+            assert xctest_bin == b"XCTEST_SIGNED_P1"
+            return _Proc(b"Installation complete!\n", 0)
+        return _Proc(b"", 0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    r = tc.post("/api/ios/sign_install_wda", json={"udid": "00008101001869990283001E"}, headers=headers)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["xctest_signed"] is True
+    assert body["device_id"] == "2"
+    assert len(pass_records) == 2
+
+    # 验证 runwda 错误识别：即使日志前文带 go-ios/testmanagerd，Error code: 103 也不再误报 DDI
+    err_msg = ios_hub._format_runwda_exit_error(
+        '{"level":"INFO","msg":"Killing test runner","module":"go-ios/testmanagerd","pid":50675}\n'
+        '{"level":"ERROR","msg":"Failed running WDA","error":"Failed to load the test bundle (Error code: 103, Domain: com.apple.XCTestErrorDomain)"}'
+    )
+    assert ".xctest" in err_msg and "一键签名并安装 WDA" in err_msg
+    assert "DDI" not in err_msg
