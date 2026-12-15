@@ -44,12 +44,36 @@ AGENT_SECRET = os.environ.get("NARCI_AGENT_SECRET", "").strip()
 REMOTE_JAR_PATH = os.environ.get("NARCI_REMOTE_JAR", "/data/local/tmp/narci_scrcpy_server.jar")
 
 
+def _stage_stable_adb(bundled: Path) -> str:
+    """冻结运行时将 _MEIPASS 中的 adb 工具复制到固定数据目录，避免临时解包目录失效或锁定导致 5037 守护进程异常。"""
+    stable_dir = DATA_DIR / "bin" / "adb"
+    try:
+        stable_dir.mkdir(parents=True, exist_ok=True)
+        for src in bundled.parent.iterdir():
+            if not src.is_file():
+                continue
+            dst = stable_dir / src.name
+            if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+                try:
+                    shutil.copy2(src, dst)
+                except OSError:
+                    pass
+        stable_exe = stable_dir / bundled.name
+        if stable_exe.exists():
+            return str(stable_exe)
+    except OSError:
+        pass
+    return str(bundled)
+
+
 def _find_adb() -> str:
     env = os.environ.get("NARCI_ADB")
     if env:
         return env
     bundled = BASE_DIR / "tools" / "adb" / ("adb.exe" if os.name == "nt" else "adb")
     if bundled.exists():
+        if getattr(sys, "frozen", False):
+            return _stage_stable_adb(bundled)
         return str(bundled)
     found = shutil.which("adb")
     if found:

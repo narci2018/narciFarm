@@ -438,3 +438,71 @@ def test_refresh_devices_auto_cleans_usb_shadow_and_stale_offline(api, monkeypat
     assert db.get_device("192.168.11.43:5555") is not None
 
 
+def test_usb_wifi_history_persistence_and_prune_survival(api, monkeypatch):
+    tc, headers = api
+    nm.db.upsert_device("USB_HIST_1", model="RedmiK50")
+
+    async def fake_usb_to_wifi(serial: str, port: int = 5555):
+        return {
+            "ok": True,
+            "serial": serial,
+            "wifi_serial": f"192.168.11.43:{port}",
+            "ip": "192.168.11.43",
+            "port": port,
+            "tcpip_out": f"restarting in TCP mode port: {port}",
+            "connect_out": f"connected to 192.168.11.43:{port}",
+        }
+
+    async def fake_list():
+        return []
+
+    monkeypatch.setattr(adb, "usb_to_wifi", fake_usb_to_wifi)
+    monkeypatch.setattr(adb, "list_devices", fake_list)
+
+    r_conv = tc.post("/api/devices/USB_HIST_1/usb_to_wifi", json={"port": 5555}, headers=headers)
+    assert r_conv.status_code == 200 and r_conv.json()["ok"] is True
+
+    r_info = tc.get("/api/devices/lan_info", headers=headers)
+    assert r_info.status_code == 200
+    hist_items = r_info.json()["usb_wifi_history"]
+    assert any(h["usb_serial"] == "USB_HIST_1" and h["wifi_serial"] == "192.168.11.43:5555" and h["model"] == "RedmiK50" for h in hist_items)
+
+    # 清理离线设备后，usb_wifi_history 仍完整保留
+    r_prune = tc.post("/api/devices/prune_offline", json={}, headers=headers)
+    assert r_prune.status_code == 200
+    assert nm.db.get_device("USB_HIST_1") is None
+
+    r_hist = tc.get("/api/devices/usb_wifi_history", headers=headers)
+    assert r_hist.status_code == 200
+    assert any(h["usb_serial"] == "USB_HIST_1" and h["wifi_serial"] == "192.168.11.43:5555" for h in r_hist.json()["items"])
+
+    r_del = tc.delete("/api/devices/usb_wifi_history/USB_HIST_1", headers=headers)
+    assert r_del.status_code == 200 and r_del.json()["deleted"] is True
+    r_hist2 = tc.get("/api/devices/usb_wifi_history", headers=headers)
+    assert all(h["usb_serial"] != "USB_HIST_1" for h in r_hist2.json()["items"])
+
+
+def test_adb_run_ok_auto_restarts_daemon_on_5037_error(monkeypatch):
+    monkeypatch.setattr(adb, "_last_daemon_restart_at", 0.0)
+    calls = []
+    first_devices = {"done": False}
+
+    async def fake_run(args, timeout=20, device=None, input_data=None):
+        calls.append(list(args))
+        if args == ["devices", "-l"] and not first_devices["done"]:
+            first_devices["done"] = True
+            err = b"* daemon not running; starting now at tcp:5037\ncould not read ok from ADB Server\n* failed to start daemon\n"
+            return 1, b"", err
+        if args == ["devices", "-l"]:
+            return 0, b"List of devices attached\n", b""
+        if args in (["kill-server"], ["start-server"]):
+            return 0, b"", b""
+        return 0, b"", b""
+
+    monkeypatch.setattr(adb, "_run", fake_run)
+    out = asyncio.run(adb._run_ok(["devices", "-l"], timeout=10))
+    assert b"List of devices attached" in out
+    assert calls == [["devices", "-l"], ["kill-server"], ["start-server"], ["devices", "-l"]]
+
+
+

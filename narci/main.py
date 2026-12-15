@@ -202,11 +202,20 @@ async def _remove_device(serial: str) -> bool:
     return db.delete_device(serial)
 
 
+def _record_usb_wifi_history(usb_serial: str, wifi_serial: str, port: int = 5555) -> None:
+    if not usb_serial or not wifi_serial:
+        return
+    _usb_wifi_map[usb_serial] = wifi_serial
+    dev = db.get_device(usb_serial)
+    model = str((dev or {}).get("model") or "")
+    db.upsert_usb_wifi_history(usb_serial, wifi_serial, model=model, port=port)
+
+
 async def _auto_usb_to_wifi(serial: str) -> None:
     try:
         res = await adb.usb_to_wifi(serial, port=5555)
         if res.get("wifi_serial"):
-            _usb_wifi_map[serial] = res["wifi_serial"]
+            _record_usb_wifi_history(serial, res["wifi_serial"], port=int(res.get("port") or 5555))
         if res.get("ok"):
             with suppress(Exception):
                 await refresh_devices()
@@ -219,9 +228,16 @@ async def _auto_usb_to_wifi(serial: str) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.connect()
+    _usb_wifi_map.clear()
+    for rec in db.list_usb_wifi_history():
+        if rec.get("usb_serial") and rec.get("wifi_serial"):
+            _usb_wifi_map[rec["usb_serial"]] = rec["wifi_serial"]
     if os.environ.get("NARCI_TEST_MODE"):
         bus.info("测试模式: 跳过后台循环")
     else:
+        if adb.server_available():
+            with suppress(Exception):
+                await adb.ensure_server(force_restart=False)
         with suppress(Exception):
             await ios_hub.load_persisted()
         _background.append(asyncio.create_task(_discovery_loop()))
@@ -613,7 +629,20 @@ async def api_lan_info():
         "cidrs": adb.detect_local_cidrs(),
         "auto_usb_wifi": db.get_setting("auto_usb_wifi", "0") == "1",
         "auto_prune_offline": db.get_setting("auto_prune_offline", "0") == "1",
+        "usb_wifi_history": db.list_usb_wifi_history(),
     }
+
+
+@app.get("/api/devices/usb_wifi_history")
+async def api_usb_wifi_history():
+    return {"items": db.list_usb_wifi_history()}
+
+
+@app.delete("/api/devices/usb_wifi_history/{usb_serial}")
+async def api_delete_usb_wifi_history(usb_serial: str):
+    deleted = db.delete_usb_wifi_history(usb_serial)
+    _usb_wifi_map.pop(usb_serial, None)
+    return {"ok": True, "deleted": deleted}
 
 
 @app.put("/api/devices/lan_settings")
@@ -671,6 +700,7 @@ async def api_connect_device(body: dict = None):
     out = await adb.connect(serial)
     ok = "connected" in out.lower()
     if ok:
+        db.touch_usb_wifi_history_by_wifi(serial)
         with suppress(Exception):
             await refresh_devices()
     return {"ok": ok, "serial": serial, "out": out}
@@ -749,7 +779,7 @@ async def api_device_usb_to_wifi(serial: str, body: dict = None):
     except adb.AdbError as e:
         raise HTTPException(400, str(e))
     if res.get("wifi_serial"):
-        _usb_wifi_map[serial] = res["wifi_serial"]
+        _record_usb_wifi_history(serial, res["wifi_serial"], port=int(res.get("port") or port))
     if res.get("ok"):
         with suppress(Exception):
             await refresh_devices()

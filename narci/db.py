@@ -335,6 +335,14 @@ CREATE TABLE IF NOT EXISTS relay_flows (
     run_id TEXT DEFAULT '',
     created_at TEXT DEFAULT (datetime('now','localtime'))
 );
+
+CREATE TABLE IF NOT EXISTS usb_wifi_history (
+    usb_serial TEXT PRIMARY KEY,
+    wifi_serial TEXT NOT NULL,
+    model TEXT DEFAULT '',
+    port INTEGER DEFAULT 5555,
+    last_connected_at TEXT DEFAULT (datetime('now','localtime'))
+);
 """
 
 
@@ -448,6 +456,74 @@ def delete_device(serial: str) -> bool:
         except Exception:
             pass
     execute("DELETE FROM devices WHERE serial=?", (serial,))
+    return existed
+
+
+# ---------- usb_wifi_history ----------
+
+def upsert_usb_wifi_history(usb_serial: str, wifi_serial: str, model: str = "", port: int = 5555) -> dict:
+    """持久化记录 USB 转 Wi-Fi 映射（重启或清理离线设备后保留）。"""
+    ts = _now()
+    clean_usb = str(usb_serial or "").strip()
+    clean_wifi = str(wifi_serial or "").strip()
+    clean_model = str(model or "").strip()
+    clean_port = max(1, min(65535, int(port or 5555)))
+    execute(
+        """INSERT INTO usb_wifi_history (usb_serial, wifi_serial, model, port, last_connected_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(usb_serial) DO UPDATE SET
+             wifi_serial=excluded.wifi_serial,
+             model=CASE WHEN excluded.model!='' THEN excluded.model ELSE usb_wifi_history.model END,
+             port=excluded.port,
+             last_connected_at=excluded.last_connected_at""",
+        (clean_usb, clean_wifi, clean_model, clean_port, ts),
+    )
+    return query_one(
+        "SELECT usb_serial, wifi_serial, model, port, last_connected_at FROM usb_wifi_history WHERE usb_serial=?",
+        (clean_usb,),
+    ) or {
+        "usb_serial": clean_usb,
+        "wifi_serial": clean_wifi,
+        "model": clean_model,
+        "port": clean_port,
+        "last_connected_at": ts,
+    }
+
+
+def list_usb_wifi_history() -> list[dict]:
+    return query(
+        "SELECT usb_serial, wifi_serial, model, port, last_connected_at "
+        "FROM usb_wifi_history ORDER BY last_connected_at DESC"
+    )
+
+
+def touch_usb_wifi_history_by_wifi(wifi_serial: str, model: str = "") -> None:
+    clean_wifi = str(wifi_serial or "").strip()
+    clean_model = str(model or "").strip()
+    if not clean_wifi:
+        return
+    ts = _now()
+    if clean_model:
+        execute(
+            "UPDATE usb_wifi_history SET last_connected_at=?, model=? WHERE wifi_serial=?",
+            (ts, clean_model, clean_wifi),
+        )
+    else:
+        execute(
+            "UPDATE usb_wifi_history SET last_connected_at=? WHERE wifi_serial=?",
+            (ts, clean_wifi),
+        )
+
+
+def delete_usb_wifi_history(key: str) -> bool:
+    clean = str(key or "").strip()
+    if not clean:
+        return False
+    existed = query_one(
+        "SELECT 1 AS hit FROM usb_wifi_history WHERE usb_serial=? OR wifi_serial=?",
+        (clean, clean),
+    ) is not None
+    execute("DELETE FROM usb_wifi_history WHERE usb_serial=? OR wifi_serial=?", (clean, clean))
     return existed
 
 

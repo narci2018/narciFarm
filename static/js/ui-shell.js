@@ -606,6 +606,7 @@
     const usbRefreshBtn = document.getElementById('lan-usb-refresh');
     const usbToWifiBtn = document.getElementById('lan-usb-to-wifi');
     const usbBtn = document.getElementById('lan-usb-tcpip');
+    const usbHistoryList = document.getElementById('lan-usb-history-list');
     const autoChk = document.getElementById('lan-auto-usb-wifi');
     const autoBadge = document.getElementById('lan-auto-badge');
     const pairHostInp = document.getElementById('pair-host');
@@ -714,13 +715,98 @@
       if (resBox) resBox.textContent = '';
     }
 
+    function renderUsbWifiHistory(items, onlineSerials) {
+      if (!usbHistoryList) return;
+      usbHistoryList.innerHTML = '';
+      if (!Array.isArray(items) || items.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'hint';
+        empty.textContent = '暂无 USB 转 Wi-Fi 历史记录（转换成功后会自动持久化保存）';
+        usbHistoryList.appendChild(empty);
+        return;
+      }
+      items.forEach((item) => {
+        const row = document.createElement('div');
+        row.className = 'ios-dev-item';
+
+        const left = document.createElement('span');
+        const isOnline = onlineSerials && onlineSerials.has(item.wifi_serial);
+
+        const st = document.createElement('span');
+        st.textContent = isOnline ? '在线' : '离线';
+        st.style.color = isOnline ? 'var(--accent)' : 'var(--ink-muted)';
+        st.style.marginRight = '6px';
+        st.style.fontWeight = '600';
+
+        const modelEl = document.createElement('strong');
+        modelEl.style.color = 'var(--ink)';
+        modelEl.textContent = item.model || 'Android';
+
+        const addrEl = document.createElement('span');
+        addrEl.className = 'mono';
+        addrEl.textContent = ` ${item.wifi_serial}`;
+
+        const metaEl = document.createElement('span');
+        metaEl.textContent = ` · USB: ${item.usb_serial}${item.last_connected_at ? ' · ' + item.last_connected_at : ''}`;
+
+        left.append(st, modelEl, addrEl, metaEl);
+
+        const actions = document.createElement('div');
+        actions.style.display = 'flex';
+        actions.style.gap = '6px';
+        actions.style.flexShrink = '0';
+
+        const reconnBtn = document.createElement('button');
+        reconnBtn.type = 'button';
+        reconnBtn.className = isOnline ? 'btn small' : 'btn small primary';
+        reconnBtn.textContent = isOnline ? '已在线' : '重连';
+        reconnBtn.disabled = !!isOnline;
+        reconnBtn.onclick = async () => {
+          reconnBtn.disabled = true;
+          reconnBtn.textContent = '连接中...';
+          try {
+            const r = await API.post('/api/devices/connect', { serial: item.wifi_serial });
+            showResult(`重连 ${item.wifi_serial}: ${r.out || (r.ok ? '已连接' : '未连接')}`);
+            if (typeof toast === 'function') toast(r.out || (r.ok ? '已连接' : '连接失败'), r.ok ? 'ok' : 'warn');
+            if (r.ok && typeof refreshDevices === 'function') refreshDevices(true);
+            await refreshModalData();
+          } catch (e) {
+            showResult(`重连失败: ${e.message || e}`);
+            reconnBtn.disabled = false;
+            reconnBtn.textContent = '重连';
+          }
+        };
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn small';
+        delBtn.textContent = '删除';
+        delBtn.onclick = async () => {
+          delBtn.disabled = true;
+          try {
+            await API.del(`/api/devices/usb_wifi_history/${encodeURIComponent(item.usb_serial)}`);
+            showResult(`已删除历史记录: ${item.model || item.usb_serial} (${item.wifi_serial})`);
+            await refreshModalData();
+          } catch (e) {
+            showResult(`删除失败: ${e.message || e}`);
+            delBtn.disabled = false;
+          }
+        };
+
+        actions.append(reconnBtn, delBtn);
+        row.append(left, actions);
+        usbHistoryList.appendChild(row);
+      });
+    }
+
     async function refreshModalData() {
+      let lanInfo = null;
       try {
-        const info = await API.get('/api/devices/lan_info');
-        syncAutoBadge(!!info.auto_usb_wifi);
+        lanInfo = await API.get('/api/devices/lan_info');
+        syncAutoBadge(!!lanInfo.auto_usb_wifi);
         if (chipsEl) {
           chipsEl.innerHTML = '';
-          (info.cidrs || []).forEach((c) => {
+          (lanInfo.cidrs || []).forEach((c) => {
             const b = document.createElement('button');
             b.type = 'button';
             b.className = 'lan-chip';
@@ -738,9 +824,12 @@
         }
       } catch (_e) {}
 
+      let onlineSerials = new Set();
       try {
         const devs = await API.get('/api/devices');
-        const usbDevs = (Array.isArray(devs) ? devs : []).filter((d) => d.state === 'device' && !String(d.serial).includes(':'));
+        const list = Array.isArray(devs) ? devs : [];
+        onlineSerials = new Set(list.filter((d) => d.state === 'device').map((d) => d.serial));
+        const usbDevs = list.filter((d) => d.state === 'device' && !String(d.serial).includes(':'));
         if (usbSel) {
           usbSel.innerHTML = usbDevs.length
             ? usbDevs.map((d) => `<option value="${d.serial}">${d.serial}${d.model ? ' · ' + d.model : ''}</option>`).join('')
@@ -750,6 +839,8 @@
         if (usbBtn) usbBtn.disabled = usbDevs.length === 0;
         if (usbToWifiBtn) usbToWifiBtn.disabled = usbDevs.length === 0;
       } catch (_e) {}
+
+      renderUsbWifiHistory((lanInfo && lanInfo.usb_wifi_history) || [], onlineSerials);
 
       try {
         const mInfo = await API.get('/api/mobile/connect_info');
@@ -975,6 +1066,7 @@
           } else {
             showResult(`已开启 5555，但自动连接 ${r.wifi_serial} 未成功: ${r.connect_out || r.tcpip_out}`);
           }
+          await refreshModalData();
         } catch (e) {
           showResult(`转换失败: ${e.message || e}`);
         } finally {

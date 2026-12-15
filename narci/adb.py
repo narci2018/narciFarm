@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import time
+import weakref
 import xml.etree.ElementTree as ET
 from typing import Optional
 
@@ -67,6 +68,37 @@ async def _run(args: list[str], timeout: float = 20, device: Optional[str] = Non
 
 
 _INJECT_DENIED_MARKS = ("INJECT_EVENTS", "SecurityException")
+_ADB_DAEMON_ERR_MARKS = (
+    "cannot connect to daemon",
+    "failed to start daemon",
+    "could not read ok from adb server",
+    "protocol fault",
+    "daemon still not running",
+)
+_daemon_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_last_daemon_restart_at: float = 0.0
+
+
+def _get_daemon_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _daemon_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _daemon_locks[loop] = lock
+    return lock
+
+
+async def ensure_server(force_restart: bool = False) -> bool:
+    """串行预热或重启 5037 端口 ADB 守护进程，防止并发拉起或死锁报错。"""
+    global _last_daemon_restart_at
+    async with _get_daemon_lock():
+        if force_restart and time.time() - _last_daemon_restart_at >= 2.0:
+            with contextlib.suppress(AdbError):
+                await _run(["kill-server"], timeout=8)
+            await asyncio.sleep(0.4)
+            _last_daemon_restart_at = time.time()
+        rc, _out, _err = await _run(["start-server"], timeout=15)
+        return rc == 0
 
 
 def _friendly_adb_error(args: list[str], err_text: str) -> str:
@@ -87,6 +119,13 @@ def _decode_bytes(data: bytes) -> str:
 
 async def _run_ok(args: list[str], timeout: float = 20, device: Optional[str] = None) -> bytes:
     rc, out, err = await _run(args, timeout, device)
+    if rc != 0:
+        combined = (_decode_bytes(err) + " " + _decode_bytes(out)).lower()
+        if args and args[0] not in ("kill-server", "start-server") and any(m in combined for m in _ADB_DAEMON_ERR_MARKS):
+            bus.warn("检测到 ADB 服务(5037)异常，正在自动重启 adb server 并重试...")
+            with contextlib.suppress(Exception):
+                await ensure_server(force_restart=True)
+            rc, out, err = await _run(args, timeout, device)
     if rc != 0:
         err_text = _decode_bytes(err).strip()[:300]
         if rc != 0 and not err_text:
