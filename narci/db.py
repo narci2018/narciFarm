@@ -343,6 +343,74 @@ CREATE TABLE IF NOT EXISTS usb_wifi_history (
     port INTEGER DEFAULT 5555,
     last_connected_at TEXT DEFAULT (datetime('now','localtime'))
 );
+
+CREATE TABLE IF NOT EXISTS warmup_plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    platform TEXT NOT NULL DEFAULT 'douyin',
+    enabled INTEGER DEFAULT 1,
+    target_json TEXT NOT NULL DEFAULT '{}',
+    active_windows_json TEXT NOT NULL DEFAULT '[]',
+    stagger_min_sec INTEGER DEFAULT 15,
+    stagger_max_sec INTEGER DEFAULT 120,
+    keywords_json TEXT NOT NULL DEFAULT '[]',
+    comments_json TEXT NOT NULL DEFAULT '[]',
+    stages_json TEXT NOT NULL DEFAULT '[]',
+    llm_config_json TEXT NOT NULL DEFAULT '{}',
+    profile_override_json TEXT NOT NULL DEFAULT '{}',
+    battery_min INTEGER DEFAULT 15,
+    temp_max REAL DEFAULT 43.0,
+    created_at TEXT DEFAULT (datetime('now','localtime')),
+    updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS warmup_device_state (
+    plan_id INTEGER NOT NULL,
+    serial TEXT NOT NULL,
+    account_id INTEGER DEFAULT 0,
+    start_date TEXT NOT NULL DEFAULT '',
+    stage TEXT NOT NULL DEFAULT 'cold_start',
+    status TEXT NOT NULL DEFAULT 'idle',
+    next_session_at REAL DEFAULT 0,
+    current_action TEXT DEFAULT '',
+    risk_count INTEGER DEFAULT 0,
+    last_error TEXT DEFAULT '',
+    last_risk_screenshot TEXT DEFAULT '',
+    updated_at REAL DEFAULT 0,
+    PRIMARY KEY (plan_id, serial)
+);
+
+CREATE TABLE IF NOT EXISTS warmup_daily_counters (
+    plan_id INTEGER NOT NULL,
+    serial TEXT NOT NULL,
+    day TEXT NOT NULL,
+    watch_sec REAL DEFAULT 0,
+    feed_views INTEGER DEFAULT 0,
+    search_count INTEGER DEFAULT 0,
+    like_count INTEGER DEFAULT 0,
+    favorite_count INTEGER DEFAULT 0,
+    follow_count INTEGER DEFAULT 0,
+    comment_count INTEGER DEFAULT 0,
+    profile_visit_count INTEGER DEFAULT 0,
+    comment_read_count INTEGER DEFAULT 0,
+    risk_hits INTEGER DEFAULT 0,
+    updated_at REAL DEFAULT 0,
+    PRIMARY KEY (plan_id, serial, day)
+);
+
+CREATE TABLE IF NOT EXISTS warmup_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    plan_id INTEGER NOT NULL,
+    serial TEXT NOT NULL,
+    day_index INTEGER DEFAULT 1,
+    action TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ok',
+    detail TEXT DEFAULT '',
+    screenshot_path TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_warmup_logs_plan_ts ON warmup_logs(plan_id, ts);
+CREATE INDEX IF NOT EXISTS idx_warmup_logs_serial ON warmup_logs(serial);
 """
 
 
@@ -1618,4 +1686,297 @@ def update_relay_flow(flow_id: int, **fields) -> None:
 
 def delete_relay_flow(flow_id: int) -> None:
     execute("DELETE FROM relay_flows WHERE id=?", (flow_id,))
+
+
+# --- 自动化养号 (warmup) ---
+
+def _today_str() -> str:
+    return time.strftime("%Y-%m-%d")
+
+
+def create_warmup_plan(
+    name: str,
+    platform: str = "douyin",
+    enabled: int = 1,
+    target_json: str = "{}",
+    active_windows_json: str = "[]",
+    stagger_min_sec: int = 15,
+    stagger_max_sec: int = 120,
+    keywords_json: str = "[]",
+    comments_json: str = "[]",
+    stages_json: str = "[]",
+    llm_config_json: str = "{}",
+    profile_override_json: str = "{}",
+    battery_min: int = 15,
+    temp_max: float = 43.0,
+) -> dict:
+    now = _now()
+    execute(
+        """INSERT INTO warmup_plans(
+               name, platform, enabled, target_json, active_windows_json,
+               stagger_min_sec, stagger_max_sec, keywords_json, comments_json,
+               stages_json, llm_config_json, profile_override_json,
+               battery_min, temp_max, created_at, updated_at
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            name, platform, int(enabled), target_json, active_windows_json,
+            int(stagger_min_sec), int(stagger_max_sec), keywords_json, comments_json,
+            stages_json, llm_config_json, profile_override_json,
+            int(battery_min), float(temp_max), now, now,
+        ),
+    )
+    return query_one("SELECT * FROM warmup_plans ORDER BY id DESC LIMIT 1", ())
+
+
+def list_warmup_plans() -> list[dict]:
+    return query("SELECT * FROM warmup_plans ORDER BY id DESC")
+
+
+def get_warmup_plan(plan_id: int) -> Optional[dict]:
+    return query_one("SELECT * FROM warmup_plans WHERE id=?", (plan_id,))
+
+
+def update_warmup_plan(plan_id: int, **fields) -> Optional[dict]:
+    allowed = {
+        "name", "platform", "enabled", "target_json", "active_windows_json",
+        "stagger_min_sec", "stagger_max_sec", "keywords_json", "comments_json",
+        "stages_json", "llm_config_json", "profile_override_json",
+        "battery_min", "temp_max",
+    }
+    sets, params = [], []
+    for k, v in fields.items():
+        if k in allowed:
+            sets.append(f"{k}=?")
+            params.append(v)
+    if not sets:
+        return get_warmup_plan(plan_id)
+    sets.append("updated_at=?")
+    params.append(_now())
+    params.append(plan_id)
+    execute(f"UPDATE warmup_plans SET {', '.join(sets)} WHERE id=?", tuple(params))
+    return get_warmup_plan(plan_id)
+
+
+def delete_warmup_plan(plan_id: int) -> None:
+    execute("DELETE FROM warmup_logs WHERE plan_id=?", (plan_id,))
+    execute("DELETE FROM warmup_daily_counters WHERE plan_id=?", (plan_id,))
+    execute("DELETE FROM warmup_device_state WHERE plan_id=?", (plan_id,))
+    execute("DELETE FROM warmup_plans WHERE id=?", (plan_id,))
+
+
+def upsert_warmup_device_state(plan_id: int, serial: str, **fields) -> dict:
+    allowed = {
+        "account_id", "start_date", "stage", "status", "next_session_at",
+        "current_action", "risk_count", "last_error", "last_risk_screenshot",
+    }
+    existing = get_warmup_device_state(plan_id, serial)
+    now_ts = time.time()
+    if existing is None:
+        vals = {
+            "account_id": int(fields.get("account_id", 0) or 0),
+            "start_date": str(fields.get("start_date") or _today_str()),
+            "stage": str(fields.get("stage") or "cold_start"),
+            "status": str(fields.get("status") or "idle"),
+            "next_session_at": float(fields.get("next_session_at", 0) or 0),
+            "current_action": str(fields.get("current_action") or ""),
+            "risk_count": int(fields.get("risk_count", 0) or 0),
+            "last_error": str(fields.get("last_error") or ""),
+            "last_risk_screenshot": str(fields.get("last_risk_screenshot") or ""),
+        }
+        execute(
+            """INSERT INTO warmup_device_state(
+                   plan_id, serial, account_id, start_date, stage, status,
+                   next_session_at, current_action, risk_count, last_error,
+                   last_risk_screenshot, updated_at
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                plan_id, serial, vals["account_id"], vals["start_date"],
+                vals["stage"], vals["status"], vals["next_session_at"],
+                vals["current_action"], vals["risk_count"], vals["last_error"],
+                vals["last_risk_screenshot"], now_ts,
+            ),
+        )
+    else:
+        sets, params = [], []
+        for k, v in fields.items():
+            if k in allowed:
+                sets.append(f"{k}=?")
+                params.append(v)
+        if sets:
+            sets.append("updated_at=?")
+            params.append(now_ts)
+            params.extend([plan_id, serial])
+            execute(
+                f"UPDATE warmup_device_state SET {', '.join(sets)} WHERE plan_id=? AND serial=?",
+                tuple(params),
+            )
+    return get_warmup_device_state(plan_id, serial)
+
+
+def get_warmup_device_state(plan_id: int, serial: str) -> Optional[dict]:
+    return query_one(
+        "SELECT * FROM warmup_device_state WHERE plan_id=? AND serial=?",
+        (plan_id, serial),
+    )
+
+
+def list_warmup_device_states(
+    plan_id: Optional[int] = None,
+    serial: Optional[str] = None,
+) -> list[dict]:
+    clauses, params = [], []
+    if plan_id is not None:
+        clauses.append("plan_id=?")
+        params.append(int(plan_id))
+    if serial:
+        clauses.append("serial=?")
+        params.append(serial)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    return query(
+        f"SELECT * FROM warmup_device_state{where} ORDER BY plan_id DESC, updated_at DESC",
+        tuple(params),
+    )
+
+
+_WARMUP_COUNTER_COLS = (
+    "watch_sec", "feed_views", "search_count", "like_count",
+    "favorite_count", "follow_count", "comment_count",
+    "profile_visit_count", "comment_read_count", "risk_hits",
+)
+
+
+def get_warmup_daily_counter(plan_id: int, serial: str, day: Optional[str] = None) -> dict:
+    d = day or _today_str()
+    row = query_one(
+        "SELECT * FROM warmup_daily_counters WHERE plan_id=? AND serial=? AND day=?",
+        (plan_id, serial, d),
+    )
+    if row:
+        return row
+    return {
+        "plan_id": plan_id,
+        "serial": serial,
+        "day": d,
+        "watch_sec": 0.0,
+        "feed_views": 0,
+        "search_count": 0,
+        "like_count": 0,
+        "favorite_count": 0,
+        "follow_count": 0,
+        "comment_count": 0,
+        "profile_visit_count": 0,
+        "comment_read_count": 0,
+        "risk_hits": 0,
+        "updated_at": 0.0,
+    }
+
+
+def inc_warmup_daily_counter(plan_id: int, serial: str, day: Optional[str] = None, **deltas) -> dict:
+    d = day or _today_str()
+    now_ts = time.time()
+    clean = {k: deltas[k] for k in deltas if k in _WARMUP_COUNTER_COLS and deltas[k]}
+    with _lock:
+        _conn.execute(
+            """INSERT OR IGNORE INTO warmup_daily_counters(plan_id, serial, day, updated_at)
+               VALUES(?,?,?,?)""",
+            (plan_id, serial, d, now_ts),
+        )
+        if clean:
+            sets = [f"{k}=COALESCE({k},0)+?" for k in clean]
+            params = list(clean.values()) + [now_ts, plan_id, serial, d]
+            _conn.execute(
+                f"UPDATE warmup_daily_counters SET {', '.join(sets)}, updated_at=? "
+                f"WHERE plan_id=? AND serial=? AND day=?",
+                tuple(params),
+            )
+        _conn.commit()
+    return get_warmup_daily_counter(plan_id, serial, d)
+
+
+def list_warmup_daily_counters(
+    plan_id: Optional[int] = None,
+    day: Optional[str] = None,
+) -> list[dict]:
+    clauses, params = [], []
+    if plan_id is not None:
+        clauses.append("plan_id=?")
+        params.append(int(plan_id))
+    if day:
+        clauses.append("day=?")
+        params.append(day)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    return query(
+        f"SELECT * FROM warmup_daily_counters{where} ORDER BY day DESC, updated_at DESC",
+        tuple(params),
+    )
+
+
+def warmup_daily_stats(plan_id: Optional[int] = None, days: int = 7) -> list[dict]:
+    days = max(1, min(90, int(days or 7)))
+    import datetime
+    cutoff = (datetime.date.today() - datetime.timedelta(days=days - 1)).strftime("%Y-%m-%d")
+    clauses = ["day>=?"]
+    params: list[Any] = [cutoff]
+    if plan_id is not None:
+        clauses.append("plan_id=?")
+        params.append(int(plan_id))
+    where = " WHERE " + " AND ".join(clauses)
+    return query(
+        f"""SELECT day,
+                   COUNT(DISTINCT serial) AS devices,
+                   ROUND(SUM(watch_sec), 1) AS watch_sec,
+                   SUM(feed_views) AS feed_views,
+                   SUM(search_count) AS search_count,
+                   SUM(like_count) AS like_count,
+                   SUM(favorite_count) AS favorite_count,
+                   SUM(follow_count) AS follow_count,
+                   SUM(comment_count) AS comment_count,
+                   SUM(profile_visit_count) AS profile_visit_count,
+                   SUM(comment_read_count) AS comment_read_count,
+                   SUM(risk_hits) AS risk_hits
+              FROM warmup_daily_counters{where}
+             GROUP BY day
+             ORDER BY day ASC""",
+        tuple(params),
+    )
+
+
+def add_warmup_log(
+    plan_id: int,
+    serial: str,
+    day_index: int,
+    action: str,
+    status: str = "ok",
+    detail: str = "",
+    screenshot_path: str = "",
+) -> dict:
+    ts = time.time()
+    execute(
+        """INSERT INTO warmup_logs(ts, plan_id, serial, day_index, action, status, detail, screenshot_path)
+           VALUES(?,?,?,?,?,?,?,?)""",
+        (ts, int(plan_id), serial, int(day_index), action, status, detail, screenshot_path),
+    )
+    return query_one("SELECT * FROM warmup_logs ORDER BY id DESC LIMIT 1", ())
+
+
+def list_warmup_logs(
+    plan_id: Optional[int] = None,
+    serial: Optional[str] = None,
+    limit: int = 100,
+) -> list[dict]:
+    limit = max(1, min(500, int(limit or 100)))
+    clauses, params = [], []
+    if plan_id is not None:
+        clauses.append("plan_id=?")
+        params.append(int(plan_id))
+    if serial:
+        clauses.append("serial=?")
+        params.append(serial)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(limit)
+    return query(
+        f"SELECT * FROM warmup_logs{where} ORDER BY ts DESC, id DESC LIMIT ?",
+        tuple(params),
+    )
+
 

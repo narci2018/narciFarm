@@ -4,7 +4,7 @@ import json
 import time
 from typing import Optional
 
-from . import adb, db, distribution, scenario
+from . import adb, db, distribution, scenario, warmup
 from .events import bus
 
 CHECK_INTERVAL = 15
@@ -112,6 +112,11 @@ async def scheduler_loop() -> None:
                 await distribution.run_due_tasks()
             except Exception as e:
                 bus.error(f"分发调度异常: {type(e).__name__}: {e}")
+            # 自动化养号错峰调度
+            try:
+                await warmup.warmup_manager.tick()
+            except Exception as e:
+                bus.error(f"养号调度异常: {type(e).__name__}: {e}")
             now = time.time()
             for schedule in db.due_schedules(now):
                 kind, value = schedule["kind"], schedule["value"]

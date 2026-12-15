@@ -622,10 +622,68 @@ async def launch_app(serial: str, package: str) -> None:
 
 
 async def stop_app(serial: str, package: str) -> None:
+    if mobile_hub.is_mobile(serial):
+        await _call_mobile(mobile_hub.input_keyevent(serial, 3))
+        return
     if ios_hub.is_ios(serial):
         await _call_ios(ios_hub.stop_app(serial, package))
         return
     await _run_ok(["shell", f"am force-stop {shlex.quote(package)}"], device=serial, timeout=15)
+
+
+async def input_text_unicode(serial: str, text: str) -> bool:
+    """跨端输入任意文本（含中文）：伴侣 APK / iOS WDA 直传；ADB 优先走 scrcpy 剪贴板或 ADBKeyboard。"""
+    if not text:
+        return True
+    if mobile_hub.is_mobile(serial):
+        await _call_mobile(mobile_hub.input_text(serial, text))
+        return True
+    if ios_hub.is_ios(serial):
+        await _call_ios(ios_hub.input_text(serial, text))
+        return True
+    if text.isascii():
+        await input_text(serial, text)
+        return True
+    # 1) 若当前存在活跃 scrcpy 会话，利用 scrcpy SetClipboard + paste 注入中文
+    try:
+        from .scrcpy_client import hub as _scrcpy_hub
+        from .scrcpy_protocol import encode_set_clipboard
+        client = _scrcpy_hub.get(serial)
+        if client is not None and getattr(client, "running", False):
+            await client.send_control(encode_set_clipboard(text, paste=True))
+            return True
+    except Exception:
+        pass
+    # 2) 尝试 ADBKeyboard 广播通道
+    try:
+        rc, out = await shell(serial, f"am broadcast -a ADB_INPUT_TEXT --es msg {shlex.quote(text)}", timeout=10)
+        if rc == 0 and "result=-1" in out:
+            return True
+    except Exception:
+        pass
+    bus.warn(f"[{serial}] 设备未启用中文输入通道（非 ASCII 文本跳过，建议开启伴侣 APK / 投屏剪贴板或安装 ADBKeyboard）")
+    return False
+
+
+async def read_battery_health(serial: str) -> dict:
+    """读取设备电量与电池温度（°C），不可用时返回 -1 / -1.0。"""
+    if mobile_hub.is_mobile(serial):
+        sess = mobile_hub.get(serial)
+        lvl = int(sess.battery) if (sess and sess.battery is not None) else -1
+        return {"level": lvl, "temp_c": -1.0}
+    if ios_hub.is_ios(serial):
+        return {"level": -1, "temp_c": -1.0}
+    try:
+        rc, out = await shell(serial, "dumpsys battery", timeout=8)
+        if rc != 0 and not out:
+            return {"level": -1, "temp_c": -1.0}
+        m_lvl = re.search(r"level:\s*(\d+)", out)
+        m_tmp = re.search(r"temperature:\s*(\d+)", out)
+        level = int(m_lvl.group(1)) if m_lvl else -1
+        temp_c = round(int(m_tmp.group(1)) / 10.0, 1) if m_tmp else -1.0
+        return {"level": level, "temp_c": temp_c}
+    except Exception:
+        return {"level": -1, "temp_c": -1.0}
 
 
 async def stay_awake(serial: str, on: bool) -> None:

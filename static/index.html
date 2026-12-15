@@ -270,6 +270,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
           <span class="nav-label">定时调度</span>
         </button>
+        <button class="tab" data-tab="warmup">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2v4"/><path d="m16.2 7.8 2.9-2.9"/><path d="M18 12h4"/><path d="m16.2 16.2 2.9 2.9"/><path d="M12 18v4"/><path d="m4.9 19.1 2.9-2.9"/><path d="M2 12h4"/><path d="m4.9 4.9 2.9 2.9"/><circle cx="12" cy="12" r="3"/></svg>
+          <span class="nav-label">自动养号</span>
+        </button>
         <button class="tab" data-tab="reports">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
           <span class="nav-label">测试报告</span>
@@ -643,6 +647,269 @@
           <thead><tr><th>ID</th><th>名称</th><th>场景</th><th>目标</th><th>类型</th><th>值</th><th>上次运行</th><th>状态</th><th>操作</th></tr></thead>
           <tbody></tbody>
         </table>
+      </div>
+    </section>
+
+    <section id="tab-warmup" class="tabpane">
+      <div class="wu-head-bar">
+        <div class="sub-tabs" data-subnav="warmup" id="wu-subtabs" style="margin-bottom:0">
+          <button class="sub-tab-btn active" data-subtarget="monitor">监控与执行</button>
+          <button class="sub-tab-btn" data-subtarget="editor">方案与 LLM 配置</button>
+          <button class="sub-tab-btn" data-subtarget="logs">日志与 7 日统计</button>
+        </div>
+        <div class="wu-head-actions">
+          <button id="wu-btn-new" type="button" class="btn small primary">新建养号方案</button>
+          <label class="btn small filelabel">导入方案<input type="file" id="wu-import-file" accept=".json" hidden></label>
+          <button id="wu-btn-refresh" type="button" class="btn small">刷新状态</button>
+          <button id="wu-btn-stop-all" type="button" class="btn small danger">全局急停</button>
+        </div>
+      </div>
+
+      <div class="wu-kpi-strip" aria-label="养号实时指标">
+        <div class="wu-kpi-card">
+          <div class="wu-kpi-label">运行中设备</div>
+          <div class="wu-kpi-val mono" id="wu-kpi-running">0</div>
+        </div>
+        <div class="wu-kpi-card">
+          <div class="wu-kpi-label">今日累计观看 (分)</div>
+          <div class="wu-kpi-val mono" id="wu-kpi-watch">0.0</div>
+        </div>
+        <div class="wu-kpi-card">
+          <div class="wu-kpi-label">今日总互动 (赞/藏/关/评)</div>
+          <div class="wu-kpi-val mono" id="wu-kpi-engage">0</div>
+        </div>
+        <div class="wu-kpi-card warn-card">
+          <div class="wu-kpi-label">风控待人工接管</div>
+          <div class="wu-kpi-val mono" id="wu-kpi-risk">0</div>
+        </div>
+      </div>
+
+      <div class="pane-card wu-monitor-pane" data-subtab="monitor">
+        <div class="wu-split">
+          <aside class="wu-plan-rail">
+            <div class="wu-section-head">
+              <h3>养号方案列表</h3>
+              <span class="hint mono" id="wu-plan-count">0 个方案</span>
+            </div>
+            <div id="wu-plan-list" class="wu-plan-list">
+              <div class="hint">暂无养号方案，点击右上角「新建养号方案」快速开始。</div>
+            </div>
+          </aside>
+
+          <div class="wu-device-main">
+            <div class="wu-section-head">
+              <h3>设备养号实时监控</h3>
+              <div style="display:flex;gap:8px;align-items:center">
+                <select id="wu-filter-plan" style="min-width:150px"><option value="">全部方案</option></select>
+                <span class="hint mono" id="wu-dev-count">0 台</span>
+              </div>
+            </div>
+            <div class="wu-table-wrap">
+              <table class="data-table wu-dev-table" id="wu-dev-table">
+                <thead>
+                  <tr>
+                    <th>设备 / 系统</th>
+                    <th>方案 / 阶段</th>
+                    <th>状态与当前动作</th>
+                    <th>今日配额进度</th>
+                    <th>操作 / 接管</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="pane-card hidden" data-subtab="editor">
+        <div class="wu-section-head">
+          <h3 id="wu-editor-title">新建养号方案</h3>
+          <div style="display:flex;gap:8px">
+            <button id="wu-ed-load-defaults" type="button" class="btn small">重置为平台默认参数</button>
+            <button id="wu-ed-save" type="button" class="btn small primary">保存养号方案</button>
+          </div>
+        </div>
+
+        <input type="hidden" id="wu-ed-id" value="">
+
+        <div class="wu-form-grid">
+          <div>
+            <label class="field-label" for="wu-ed-name">方案名称</label>
+            <input id="wu-ed-name" placeholder="例如：抖音美食号每日冷启动">
+          </div>
+          <div>
+            <label class="field-label" for="wu-ed-platform">目标平台</label>
+            <select id="wu-ed-platform">
+              <option value="douyin">抖音 (Douyin)</option>
+              <option value="tiktok">TikTok</option>
+              <option value="custom">自定义应用 (Custom)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="wu-ed-target-mode">目标设备范围</label>
+            <select id="wu-ed-target-mode">
+              <option value="selected">使用左侧已勾选设备</option>
+              <option value="group">按设备分组</option>
+              <option value="all">全部在线设备 (Android + APK + iOS)</option>
+            </select>
+          </div>
+          <div id="wu-ed-group-wrap" class="hidden">
+            <label class="field-label" for="wu-ed-group">选择分组</label>
+            <select id="wu-ed-group"></select>
+          </div>
+          <div>
+            <label class="field-label" for="wu-ed-stagger-min">错峰等待下限 (秒)</label>
+            <input id="wu-ed-stagger-min" type="number" min="0" value="15" class="mono">
+          </div>
+          <div>
+            <label class="field-label" for="wu-ed-stagger-max">错峰等待上限 (秒)</label>
+            <input id="wu-ed-stagger-max" type="number" min="0" value="120" class="mono">
+          </div>
+          <div>
+            <label class="field-label" for="wu-ed-bat-min">最低电量保护 (%)</label>
+            <input id="wu-ed-bat-min" type="number" min="5" max="80" value="15" class="mono">
+          </div>
+          <div>
+            <label class="field-label" for="wu-ed-temp-max">最高电池温度保护 (°C)</label>
+            <input id="wu-ed-temp-max" type="number" min="30" max="55" step="0.5" value="43.0" class="mono">
+          </div>
+        </div>
+
+        <div class="form-row" style="margin-top:8px">
+          <label class="chk"><input type="checkbox" id="wu-ed-enabled" checked> 启用活跃时段自动调度</label>
+          <span class="hint" id="wu-ed-selected-hint"></span>
+        </div>
+
+        <div id="wu-custom-block" class="wu-subpanel hidden">
+          <h4>自定义应用与场景绑定 (Custom Profile)</h4>
+          <div class="wu-form-grid">
+            <div>
+              <label class="field-label" for="wu-ed-android-pkg">Android 包名</label>
+              <input id="wu-ed-android-pkg" class="mono" placeholder="例如 com.xingin.xhs">
+            </div>
+            <div>
+              <label class="field-label" for="wu-ed-ios-bundle">iOS Bundle ID</label>
+              <input id="wu-ed-ios-bundle" class="mono" placeholder="例如 com.xingin.discover">
+            </div>
+            <div>
+              <label class="field-label" for="wu-ed-custom-scenario">或绑定「场景编排」脚本（可选）</label>
+              <select id="wu-ed-custom-scenario"><option value="0">-- 使用内建浏览与互动状态机 --</option></select>
+            </div>
+          </div>
+        </div>
+
+        <div class="wu-subpanel">
+          <h4>活跃时间窗 (每行一段 HH:MM-HH:MM，时段外自动休眠)</h4>
+          <div class="wu-two-col">
+            <div>
+              <textarea id="wu-ed-windows" rows="3" class="mono" placeholder="09:00-12:00&#10;14:00-18:00&#10;19:30-22:30"></textarea>
+            </div>
+            <div>
+              <label class="field-label" for="wu-ed-keywords">垂直兴趣搜索词库（每行一个关键词）</label>
+              <textarea id="wu-ed-keywords" rows="3" placeholder="日常vlog&#10;美食探店&#10;好物分享"></textarea>
+            </div>
+          </div>
+        </div>
+
+        <div class="wu-subpanel">
+          <h4>分阶段成长曲线与每日硬上限（越早期越保守，防新号风控）</h4>
+          <div class="wu-table-wrap">
+            <table class="data-table wu-stages-table" id="wu-stages-table">
+              <thead>
+                <tr>
+                  <th>阶段</th>
+                  <th>天数起-止</th>
+                  <th>日观看(分)</th>
+                  <th>单次(分)</th>
+                  <th>上限条数</th>
+                  <th>搜索上限</th>
+                  <th>点赞率/上限</th>
+                  <th>收藏率/上限</th>
+                  <th>关注率/上限</th>
+                  <th>主页访问/上限</th>
+                  <th>看评/上限</th>
+                  <th>发评论(开关/率/上限)</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="wu-subpanel">
+          <h4>评论语料模板池 + 可选 LLM 接口设置（安全熔断优先，不接管验证码）</h4>
+          <div class="wu-two-col">
+            <div>
+              <label class="field-label" for="wu-ed-comments">评论模板池（支持 {a|b|c} 随机变体与 {kw} 关键词替换，每行一条）</label>
+              <textarea id="wu-ed-comments" rows="6" placeholder="{这个|这段}拍得真{不错|自然}&#10;学到了，{感谢分享|非常实用}"></textarea>
+            </div>
+            <div class="wu-llm-box">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+                <label class="chk"><input type="checkbox" id="wu-llm-enabled"> 启用 OpenAI 兼容 LLM 生成评论（失败自动回退模板）</label>
+                <button id="wu-llm-test" type="button" class="btn small">测试 LLM 接口</button>
+              </div>
+              <div class="wu-form-grid compact">
+                <div>
+                  <label class="field-label" for="wu-llm-provider">服务商预设</label>
+                  <select id="wu-llm-provider">
+                    <option value="openai">OpenAI</option>
+                    <option value="deepseek">DeepSeek</option>
+                    <option value="qwen">通义千问 (DashScope)</option>
+                    <option value="custom">自定义兼容接口</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label" for="wu-llm-model">模型名称</label>
+                  <input id="wu-llm-model" class="mono" placeholder="gpt-4o-mini / deepseek-chat">
+                </div>
+                <div style="grid-column:span 2">
+                  <label class="field-label" for="wu-llm-url">Base URL</label>
+                  <input id="wu-llm-url" class="mono" placeholder="https://api.openai.com/v1">
+                </div>
+                <div style="grid-column:span 2">
+                  <label class="field-label" for="wu-llm-key">API Key（本地存储，导出方案时自动脱敏）</label>
+                  <input id="wu-llm-key" type="password" class="mono" placeholder="sk-...">
+                </div>
+                <div style="grid-column:span 2">
+                  <label class="field-label" for="wu-llm-prompt">System Prompt</label>
+                  <input id="wu-llm-prompt" placeholder="提示词角色与字数限制">
+                </div>
+              </div>
+              <div id="wu-llm-test-result" class="hint" style="margin-top:6px"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="pane-card hidden" data-subtab="logs">
+        <div class="wu-section-head">
+          <h3>最近 7 日养号趋势与操作审计</h3>
+          <div style="display:flex;gap:8px;align-items:center">
+            <select id="wu-log-plan"><option value="">全部方案</option></select>
+            <input id="wu-log-serial" class="mono" placeholder="按设备序列号过滤" style="width:170px">
+            <button id="wu-log-refresh" type="button" class="btn small">查询</button>
+          </div>
+        </div>
+        <div class="wu-stats-layout">
+          <div class="wu-subpanel">
+            <h4>7 日聚合趋势（观看分钟 &amp; 互动数）</h4>
+            <div id="wu-stats-chart" class="wu-stats-chart"></div>
+            <table class="data-table mono" id="wu-stats-table" style="margin-top:10px">
+              <thead><tr><th>日期</th><th>设备数</th><th>观看(分)</th><th>浏览条数</th><th>点赞</th><th>收藏</th><th>关注</th><th>评论</th><th>风控</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <div class="wu-subpanel">
+            <h4>操作明细日志</h4>
+            <div class="wu-table-wrap" style="max-height:460px;overflow:auto">
+              <table class="data-table" id="wu-log-table">
+                <thead><tr><th>时间</th><th>设备</th><th>阶段</th><th>动作</th><th>详情</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -1500,6 +1767,7 @@
 <script src="/static/js/scenario.js?v=060"></script>
 <script src="/static/js/qr-mini.js?v=060"></script>
 <script src="/static/js/app.js?v=060"></script>
+<script src="/static/js/warmup.js?v=060"></script>
 <script src="/static/js/ui-shell.js?v=060"></script>
 </body>
 </html>

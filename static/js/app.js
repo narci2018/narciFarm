@@ -361,6 +361,7 @@ function bindTabs() {
       if (tab.dataset.tab === 'monitor') loadMonitor();
       if (tab.dataset.tab === 'overview') loadMyBookings();
       if (tab.dataset.tab === 'schedule') refreshSchedules();
+      if (tab.dataset.tab === 'warmup' && window.WarmupUI) WarmupUI.load();
     };
   });
 }

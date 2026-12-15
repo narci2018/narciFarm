@@ -16,7 +16,8 @@ from fastapi.staticfiles import StaticFiles
 
 from . import (adb, auth as _auth, db, devicepolicy, distribution,
                netlimit as _netlimit_mod, plugins,
-               reports, scenario, scheduler, vision)
+               reports, risk_control, scenario, scheduler, vision,
+               warmup, warmup_profiles)
 from .config import (CAPTURES_DIR, DATA_DIR, DEVICE_REFRESH_INTERVAL, HOST,
                      MAX_FPS, MAX_SIZE, PORT, PUBLISH_TEMPLATES_DIR,
                      SNAPSHOT_INTERVAL, STATIC_DIR, UPLOADS_DIR, VIDEO_BITRATE)
@@ -232,6 +233,8 @@ async def lifespan(app: FastAPI):
     for rec in db.list_usb_wifi_history():
         if rec.get("usb_serial") and rec.get("wifi_serial"):
             _usb_wifi_map[rec["usb_serial"]] = rec["wifi_serial"]
+    risk_control.load_persisted_risk_states()
+    warmup.warmup_manager.set_busy_checker(_is_device_busy_for_warmup)
     if os.environ.get("NARCI_TEST_MODE"):
         bus.info("测试模式: 跳过后台循环")
     else:
@@ -257,10 +260,30 @@ async def lifespan(app: FastAPI):
     bus.info("lifespan 关闭: 停止后台任务与投屏会话")
     for t in _background:
         t.cancel()
+    await warmup.warmup_manager.stop_all()
     await hub.stop_all()
     await ios_hub.close_all()
     await ios_signer.close_all()
     bus.info("lifespan 关闭完成")
+
+
+def _is_device_busy_for_warmup(serial: str) -> Optional[str]:
+    """检测设备是否正被实时投屏或场景引擎占用，避免自动养号抢夺人工焦点。"""
+    c = hub.get(serial)
+    if c is not None and getattr(c, "_subscribers", None):
+        return "实时投屏中"
+    ms = mobile_hub.get(serial)
+    if ms is not None and getattr(ms, "_subscribers", None):
+        return "伴侣投屏中"
+    isess = ios_hub.get(serial)
+    if isess is not None and getattr(isess, "_subscribers", None):
+        return "iOS投屏中"
+    for run in scenario.list_runs():
+        if run.get("status") == "running":
+            dev = (run.get("devices") or {}).get(serial)
+            if dev and dev.get("status") == "running":
+                return "场景运行中"
+    return None
 
 
 __version__ = "0.10.0"
@@ -3430,6 +3453,252 @@ async def api_run_relay_flow(flow_id: int, body: dict,
     db.update_relay_flow(flow_id, run_id=run_id)
     bus.info(f"接力流水线[{flow['name']}] 启动 run={run_id[:8]} 设备={available}")
     return {"ok": True, "run_id": run_id, "devices": available}
+
+
+# ---------- 自动化养号 (Warmup) ----------
+
+def _serialize_warmup_payload(body: dict, existing: Optional[dict] = None) -> dict:
+    platform = str(body.get("platform") or (existing or {}).get("platform") or "douyin").strip().lower()
+    if platform not in ("douyin", "tiktok", "custom"):
+        platform = "custom"
+    fields: dict = {}
+    if "name" in body or existing is None:
+        name = str(body.get("name") or "").strip()
+        if not name and existing is None:
+            raise HTTPException(400, "养号方案名称不能为空")
+        if name:
+            fields["name"] = name
+    fields["platform"] = platform
+    if "enabled" in body:
+        fields["enabled"] = 1 if body["enabled"] else 0
+    elif existing is None:
+        fields["enabled"] = 1
+    if "stagger_min_sec" in body:
+        fields["stagger_min_sec"] = max(0, int(body["stagger_min_sec"] or 0))
+    if "stagger_max_sec" in body:
+        fields["stagger_max_sec"] = max(fields.get("stagger_min_sec", 0), int(body["stagger_max_sec"] or 0))
+    if "battery_min" in body:
+        fields["battery_min"] = max(5, min(90, int(body["battery_min"] or 15)))
+    if "temp_max" in body:
+        fields["temp_max"] = max(30.0, min(60.0, float(body["temp_max"] or 43.0)))
+
+    def _dump_field(val, default_val):
+        if isinstance(val, str):
+            return val
+        return json.dumps(val if val is not None else default_val, ensure_ascii=False)
+
+    if "target" in body or existing is None:
+        fields["target_json"] = _dump_field(body.get("target"), {"mode": "all", "serials": [], "group_id": 0})
+    if "active_windows" in body or existing is None:
+        fields["active_windows_json"] = _dump_field(body.get("active_windows"), warmup_profiles.default_active_windows())
+    if "keywords" in body or existing is None:
+        fields["keywords_json"] = _dump_field(body.get("keywords"), warmup_profiles.default_keywords(platform))
+    if "comments" in body or existing is None:
+        fields["comments_json"] = _dump_field(body.get("comments"), warmup_profiles.default_comments(platform))
+    if "stages" in body or existing is None:
+        fields["stages_json"] = _dump_field(body.get("stages"), warmup_profiles.default_stages())
+    if "llm_config" in body or existing is None:
+        fields["llm_config_json"] = _dump_field(body.get("llm_config"), warmup_profiles.default_llm_config())
+    if "profile_override" in body or existing is None:
+        fields["profile_override_json"] = _dump_field(body.get("profile_override"), {})
+    return fields
+
+
+@app.get("/api/warmup/profiles")
+async def api_warmup_profiles(_=Depends(_auth.require_user)):
+    return warmup_profiles.list_profiles()
+
+
+@app.get("/api/warmup/defaults")
+async def api_warmup_defaults(platform: str = "douyin", _=Depends(_auth.require_user)):
+    plat = (platform or "douyin").strip().lower()
+    return {
+        "platform": plat,
+        "active_windows": warmup_profiles.default_active_windows(),
+        "keywords": warmup_profiles.default_keywords(plat),
+        "comments": warmup_profiles.default_comments(plat),
+        "stages": warmup_profiles.default_stages(),
+        "llm_config": warmup_profiles.default_llm_config(),
+        "profile": warmup_profiles.get_profile(plat),
+    }
+
+
+@app.get("/api/warmup/status")
+async def api_warmup_status(_=Depends(_auth.require_user)):
+    return await warmup.warmup_manager.get_status_snapshot()
+
+
+@app.get("/api/warmup/plans")
+async def api_warmup_plans(_=Depends(_auth.require_user)):
+    snap = await warmup.warmup_manager.get_status_snapshot()
+    return snap["plans"]
+
+
+@app.post("/api/warmup/plans")
+async def api_create_warmup_plan(body: dict, _=Depends(_auth.require_user)):
+    fields = _serialize_warmup_payload(body or {})
+    plan = db.create_warmup_plan(**fields)
+    bus.info(f"已创建养号方案: {plan['name']} ({plan['platform']})")
+    return {"ok": True, "plan": plan}
+
+
+@app.put("/api/warmup/plans/{plan_id}")
+async def api_update_warmup_plan(plan_id: int, body: dict, _=Depends(_auth.require_user)):
+    existing = db.get_warmup_plan(plan_id)
+    if not existing:
+        raise HTTPException(404, "养号方案不存在")
+    fields = _serialize_warmup_payload(body or {}, existing=existing)
+    updated = db.update_warmup_plan(plan_id, **fields)
+    return {"ok": True, "plan": updated}
+
+
+@app.delete("/api/warmup/plans/{plan_id}")
+async def api_delete_warmup_plan(plan_id: int, _=Depends(_auth.require_user)):
+    existing = db.get_warmup_plan(plan_id)
+    if not existing:
+        raise HTTPException(404, "养号方案不存在")
+    await warmup.warmup_manager.stop_plan(plan_id)
+    db.delete_warmup_plan(plan_id)
+    return {"ok": True}
+
+
+@app.post("/api/warmup/plans/{plan_id}/start")
+async def api_start_warmup_plan(plan_id: int, body: dict = None, _=Depends(_auth.require_user)):
+    body = body or {}
+    immediate = bool(body.get("immediate", True))
+    serials = body.get("serials")
+    try:
+        res = await warmup.warmup_manager.start_plan(plan_id, immediate=immediate, serials=serials)
+        return {"ok": True, **res}
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.post("/api/warmup/plans/{plan_id}/pause")
+async def api_pause_warmup_plan(plan_id: int, _=Depends(_auth.require_user)):
+    if not db.get_warmup_plan(plan_id):
+        raise HTTPException(404, "养号方案不存在")
+    stopped = await warmup.warmup_manager.pause_plan(plan_id)
+    return {"ok": True, "stopped": stopped}
+
+
+@app.post("/api/warmup/plans/{plan_id}/stop")
+async def api_stop_warmup_plan(plan_id: int, _=Depends(_auth.require_user)):
+    if not db.get_warmup_plan(plan_id):
+        raise HTTPException(404, "养号方案不存在")
+    stopped = await warmup.warmup_manager.stop_plan(plan_id)
+    return {"ok": True, "stopped": stopped}
+
+
+@app.post("/api/warmup/stop_all")
+async def api_warmup_stop_all(_=Depends(_auth.require_user)):
+    stopped = await warmup.warmup_manager.stop_all()
+    bus.warn(f"养号全局急停已触发，停止任务数={stopped}")
+    return {"ok": True, "stopped": stopped}
+
+
+@app.post("/api/warmup/devices/{serial}/resume")
+async def api_warmup_resume_device(serial: str, body: dict = None, _=Depends(_auth.require_user)):
+    body = body or {}
+    plan_id = int(body.get("plan_id") or 0)
+    clear_risk = bool(body.get("clear_risk", True))
+    if not plan_id:
+        states = db.list_warmup_device_states(serial=serial)
+        if not states:
+            raise HTTPException(404, "未找到该设备的养号记录")
+        plan_id = int(states[0]["plan_id"])
+    st = await warmup.warmup_manager.resume_device(plan_id, serial, clear_risk=clear_risk)
+    return {"ok": True, "state": st}
+
+
+@app.post("/api/warmup/devices/{serial}/pause")
+async def api_warmup_pause_device(serial: str, body: dict = None, _=Depends(_auth.require_user)):
+    body = body or {}
+    plan_id = int(body.get("plan_id") or 0)
+    if not plan_id:
+        states = db.list_warmup_device_states(serial=serial)
+        if not states:
+            raise HTTPException(404, "未找到该设备的养号记录")
+        plan_id = int(states[0]["plan_id"])
+    st = await warmup.warmup_manager.pause_device(plan_id, serial)
+    return {"ok": True, "state": st}
+
+
+@app.post("/api/warmup/devices/{serial}/reset_stage")
+async def api_warmup_reset_device_stage(serial: str, body: dict = None, _=Depends(_auth.require_user)):
+    body = body or {}
+    plan_id = int(body.get("plan_id") or 0)
+    day_index = max(1, int(body.get("day_index", 1) or 1))
+    if not plan_id:
+        states = db.list_warmup_device_states(serial=serial)
+        if not states:
+            raise HTTPException(404, "未找到该设备的养号记录")
+        plan_id = int(states[0]["plan_id"])
+    st = warmup.warmup_manager.reset_device_stage(plan_id, serial, day_index=day_index)
+    return {"ok": True, "state": st}
+
+
+@app.get("/api/warmup/logs")
+async def api_warmup_logs(
+    plan_id: Optional[int] = None,
+    serial: Optional[str] = None,
+    limit: int = 100,
+    _=Depends(_auth.require_user),
+):
+    return db.list_warmup_logs(plan_id=plan_id, serial=serial or None, limit=limit)
+
+
+@app.get("/api/warmup/stats")
+async def api_warmup_stats(
+    plan_id: Optional[int] = None,
+    days: int = 7,
+    _=Depends(_auth.require_user),
+):
+    return db.warmup_daily_stats(plan_id=plan_id, days=days)
+
+
+@app.post("/api/warmup/llm/test")
+async def api_warmup_llm_test(body: dict, _=Depends(_auth.require_user)):
+    body = body or {}
+    llm_cfg = body.get("llm_config") if isinstance(body.get("llm_config"), dict) else body
+    keyword = str(body.get("keyword") or "生活分享")
+    return await warmup.test_llm_config(llm_cfg, keyword=keyword)
+
+
+@app.get("/api/warmup/plans/{plan_id}/export")
+async def api_export_warmup_plan(plan_id: int, _=Depends(_auth.require_user)):
+    plan = db.get_warmup_plan(plan_id)
+    if not plan:
+        raise HTTPException(404, "养号方案不存在")
+    llm_cfg = json.loads(plan.get("llm_config_json") or "{}")
+    if isinstance(llm_cfg, dict) and llm_cfg.get("api_key"):
+        llm_cfg["api_key"] = ""  # 导出脱敏，不泄露密钥
+    return {
+        "name": plan["name"],
+        "platform": plan["platform"],
+        "enabled": bool(plan["enabled"]),
+        "target": json.loads(plan.get("target_json") or "{}"),
+        "active_windows": json.loads(plan.get("active_windows_json") or "[]"),
+        "stagger_min_sec": plan["stagger_min_sec"],
+        "stagger_max_sec": plan["stagger_max_sec"],
+        "keywords": json.loads(plan.get("keywords_json") or "[]"),
+        "comments": json.loads(plan.get("comments_json") or "[]"),
+        "stages": json.loads(plan.get("stages_json") or "[]"),
+        "llm_config": llm_cfg,
+        "profile_override": json.loads(plan.get("profile_override_json") or "{}"),
+        "battery_min": plan["battery_min"],
+        "temp_max": plan["temp_max"],
+    }
+
+
+@app.post("/api/warmup/plans/import")
+async def api_import_warmup_plan(body: dict, _=Depends(_auth.require_user)):
+    data = dict(body or {})
+    if not data.get("name"):
+        data["name"] = f"导入养号方案 {time.strftime('%m%d-%H%M')}"
+    fields = _serialize_warmup_payload(data)
+    plan = db.create_warmup_plan(**fields)
+    return {"ok": True, "plan": plan}
 
 
 @app.get("/metrics")

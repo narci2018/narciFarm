@@ -807,12 +807,13 @@ async def abort_run(run_id: str) -> bool:
 def list_runs() -> list[dict]:
     out = []
     for run in _runs.values():
-        running = any(d["status"] == "running" for d in run["devices"].values())
+        devices = run.get("devices") or {}
+        running = any(d.get("status") == "running" for d in devices.values())
         out.append({
-            "run_id": run["run_id"], "status": "running" if running else "finished",
-            "repeat": run["repeat"], "started_at": run["started_at"],
+            "run_id": run.get("run_id", ""), "status": "running" if running else "finished",
+            "repeat": run.get("repeat", 1), "started_at": run.get("started_at", 0),
             "devices": {k: {kk: vv for kk, vv in v.items() if kk != "results"}
-                        for k, v in run["devices"].items()},
+                        for k, v in devices.items()},
         })
     return sorted(out, key=lambda r: -r["started_at"])[-50:]
 

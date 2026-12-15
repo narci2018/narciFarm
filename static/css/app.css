@@ -1270,3 +1270,103 @@ body.is-electron .shutdown-page { height: calc(100dvh - 34px); }
   body.printing .bar-fill { background: #0f8c7e; }
   body { background: #ffffff; color: #14181f; }
 }
+
+/* ---------- 自动化养号 (Warmup Cockpit) ---------- */
+.wu-head-bar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap; margin-bottom: 14px;
+}
+.wu-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.wu-kpi-strip {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px; margin-bottom: 14px;
+}
+.wu-kpi-card {
+  background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: var(--radius-md); padding: 12px 14px;
+  box-shadow: var(--shadow-card);
+}
+.wu-kpi-card.warn-card { border-color: rgba(234, 179, 8, 0.26); }
+.wu-kpi-label { font-size: 11px; color: var(--ink-muted); letter-spacing: 0.04em; text-transform: uppercase; }
+.wu-kpi-val {
+  font-size: 22px; font-weight: 600; color: var(--ink);
+  font-variant-numeric: tabular-nums; margin-top: 4px;
+}
+.wu-split {
+  display: grid; grid-template-columns: 310px minmax(0, 1fr);
+  gap: 16px; align-items: start;
+}
+.wu-plan-rail {
+  border-right: 1px solid var(--border); padding-right: 14px;
+  min-width: 0;
+}
+.wu-device-main { min-width: 0; }
+.wu-section-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; margin-bottom: 10px;
+}
+.wu-section-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.wu-plan-list { display: flex; flex-direction: column; gap: 8px; }
+.wu-plan-card {
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius-md); padding: 10px 12px;
+  transition: border-color var(--t-fast) var(--ease-spring), transform var(--t-fast) var(--ease-spring);
+}
+.wu-plan-card:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+.wu-plan-card.active { border-color: var(--accent); background: var(--accent-soft); }
+.wu-plan-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.wu-plan-name { font-weight: 600; font-size: 13px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wu-plan-meta { font-size: 11px; color: var(--ink-muted); margin-top: 4px; font-variant-numeric: tabular-nums; }
+.wu-plan-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.wu-pill {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 500;
+  border: 1px solid var(--border); background: var(--surface-3); color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+.wu-pill.ok { color: var(--ok); background: var(--ok-soft); border-color: rgba(34, 197, 94, 0.28); }
+.wu-pill.warn { color: var(--warn); background: var(--warn-soft); border-color: rgba(234, 179, 8, 0.28); }
+.wu-pill.bad { color: var(--bad); background: var(--bad-soft); border-color: rgba(239, 68, 68, 0.30); }
+.wu-pill.accent { color: var(--accent); background: var(--accent-soft); border-color: var(--accent-ring); }
+.wu-table-wrap { width: 100%; overflow-x: auto; }
+.wu-dev-table td { vertical-align: top; }
+.wu-quota-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(95px, 1fr));
+  gap: 4px 10px; font-size: 11px; font-variant-numeric: tabular-nums;
+}
+.wu-qbar { height: 4px; border-radius: 999px; background: var(--surface-3); overflow: hidden; margin-top: 2px; }
+.wu-qbar > span { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
+.wu-form-grid {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+.wu-form-grid.compact { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.wu-subpanel {
+  margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);
+}
+.wu-subpanel h4 { margin: 0 0 8px 0; font-size: 12px; font-weight: 600; color: var(--ink-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.wu-two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.wu-llm-box {
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius-md); padding: 10px 12px;
+}
+.wu-stages-table input[type="number"] { width: 58px; padding: 3px 5px; font-size: 12px; }
+.wu-stats-layout { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.wu-stats-chart {
+  min-height: 118px; background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius-md); padding: 10px;
+}
+.wu-risk-row { background: rgba(239, 68, 68, 0.05); }
+.wu-shot-link { font-size: 11px; color: var(--accent); text-decoration: underline; }
+
+@media (max-width: 1100px) {
+  .wu-split { grid-template-columns: 1fr; }
+  .wu-plan-rail { border-right: none; border-bottom: 1px solid var(--border); padding-right: 0; padding-bottom: 12px; }
+  .wu-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .wu-stats-layout { grid-template-columns: 1fr; }
+}
+@media (max-width: 768px) {
+  .wu-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .wu-form-grid, .wu-form-grid.compact, .wu-two-col { grid-template-columns: 1fr; }
+}
+
