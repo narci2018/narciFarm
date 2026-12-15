@@ -504,3 +504,40 @@ def test_warmup_presets_and_idempotent_seeding(isolated_db):
     dup = warmup.create_plan_from_preset("douyin_daily_keepalive")
     assert "#2" in dup["name"]
 
+
+def test_adb_launch_app_resolution_and_missing_pkg(monkeypatch):
+    calls = []
+
+    async def fake_resolve(serial, pkg):
+        if pkg == "com.zhiliaoapp.musically":
+            return "com.zhiliaoapp.musically/com.ss.android.ugc.aweme.splash.SplashActivity"
+        raise adb.AdbError(f"未找到启动 Activity: {pkg}")
+
+    async def fake_run_ok(args, timeout=20, device=None):
+        calls.append(("run_ok", device, args))
+        return b"Starting: Intent"
+
+    async def fake_shell(serial, cmd, timeout=20):
+        calls.append(("shell", serial, cmd))
+        return 1, ""
+
+    monkeypatch.setattr(adb, "resolve_launch_activity", fake_resolve)
+    monkeypatch.setattr(adb, "_run_ok", fake_run_ok)
+    monkeypatch.setattr(adb, "shell", fake_shell)
+
+    # 1) 正常解析主 Activity 并精确 am start -n 启动
+    asyncio.run(adb.launch_app("192.168.11.43:5555", "com.zhiliaoapp.musically"))
+    assert calls[-1][0] == "run_ok"
+    assert "com.zhiliaoapp.musically/com.ss.android.ugc.aweme.splash.SplashActivity" in " ".join(calls[-1][2])
+
+    # 2) 显式 component 直接 am start -n
+    asyncio.run(adb.launch_app("192.168.11.43:5555", "com.xingin.xhs/.index.v2.IndexActivityV2"))
+    assert "com.xingin.xhs/.index.v2.IndexActivityV2" in " ".join(calls[-1][2])
+
+    # 3) 未安装的应用报错"设备未安装应用"，绝不再以裸包名调 am start -n
+    calls.clear()
+    with pytest.raises(adb.AdbError, match="设备未安装应用"):
+        asyncio.run(adb.launch_app("192.168.11.43:5555", "com.ss.android.ugc.aweme"))
+    assert not any(c[0] == "run_ok" for c in calls)
+
+

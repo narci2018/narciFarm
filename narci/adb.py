@@ -616,9 +616,26 @@ async def launch_app(serial: str, package: str) -> None:
     if ios_hub.is_ios(serial):
         await _call_ios(ios_hub.launch_app(serial, package))
         return
-    rc, out = await shell(serial, f"monkey -p {shlex.quote(package)} -c android.intent.category.LAUNCHER 1", timeout=25)
-    if rc != 0 or "No activities found" in out or "Error" in out:
-        await _run_ok(["shell", f"am start -n {shlex.quote(package)}"], device=serial, timeout=20)
+    pkg = str(package or "").strip()
+    if not pkg:
+        raise AdbError("应用包名不能为空")
+    if "/" in pkg:
+        await _run_ok(["shell", f"am start -n {shlex.quote(pkg)}"], device=serial, timeout=20)
+        return
+    # 1. 优先解析主 LAUNCHER Activity 并通过 am start -n 精确启动（比 monkey 更稳且不依赖事件注入权限）
+    with contextlib.suppress(AdbError):
+        comp = await resolve_launch_activity(serial, pkg)
+        if comp:
+            await _run_ok(["shell", f"am start -n {shlex.quote(comp)}"], device=serial, timeout=20)
+            return
+    # 2. 检查包是否确实已安装，避免对未安装应用执行 am start -n <bare_pkg> 触发 Bad component name
+    rc_p, out_p = await shell(serial, f"pm path {shlex.quote(pkg)}", timeout=10)
+    if rc_p != 0 or not out_p.strip():
+        raise AdbError(f"设备未安装应用 {pkg}（请确认该设备已安装目标 App，或切换对应平台方案）")
+    # 3. 兜底使用 monkey 启动 LAUNCHER
+    rc, out = await shell(serial, f"monkey -p {shlex.quote(pkg)} -c android.intent.category.LAUNCHER 1", timeout=25)
+    if rc != 0 or "No activities found" in out or "monkey aborted" in out.lower():
+        raise AdbError(f"启动应用失败 {pkg}: {(out or '').strip()[:200]}")
 
 
 async def stop_app(serial: str, package: str) -> None:

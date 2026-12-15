@@ -1032,12 +1032,13 @@ class WarmupManager:
             raise
         except Exception as e:
             err_msg = f"{type(e).__name__}: {e}"
+            missing_app = "设备未安装应用" in str(e)
             db.upsert_warmup_device_state(
                 pid, serial,
-                status="sleeping",
-                next_session_at=time.time() + 300,
+                status="paused_manual" if missing_app else "sleeping",
+                next_session_at=0 if missing_app else time.time() + 300,
                 last_error=err_msg,
-                current_action="运行异常，5 分钟后自动重试",
+                current_action=f"未安装 {profile['name']}，请切换对应平台方案" if missing_app else "运行异常，5 分钟后自动重试",
             )
             db.add_warmup_log(pid, serial, day_index, "error", "error", err_msg)
             bus.warn(f"[养号异常] {serial}: {err_msg}")

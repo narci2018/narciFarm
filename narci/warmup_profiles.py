@@ -16,7 +16,7 @@ PROFILES: dict[str, dict[str, Any]] = {
         "name": "抖音 (Douyin)",
         "description": "面向抖音短视频的拟人化浏览、垂直搜索、点赞/收藏/关注/主页停留及评论养号",
         "android_package": "com.ss.android.ugc.aweme",
-        "android_alt_packages": [],
+        "android_alt_packages": ["com.ss.android.ugc.aweme.lite"],
         "ios_bundle_id": "com.ss.iphone.ugc.Aweme",
         "feed_area": {
             "x1_min": 0.42, "x1_max": 0.64,
