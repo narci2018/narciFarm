@@ -384,6 +384,8 @@ def test_busy_and_battery_guards_and_risk_persistence(isolated_db, monkeypatch):
         name="守卫测试",
         platform="douyin",
         target_json=json.dumps({"mode": "serials", "serials": ["BUSY_DEV", "HOT_DEV"]}),
+        stagger_min_sec=0,
+        stagger_max_sec=0,
         temp_max=40.0,
     )
     warmup.warmup_manager.set_busy_checker(lambda s: "实时投屏中" if s == "BUSY_DEV" else None)
@@ -464,3 +466,41 @@ def test_warmup_rest_api_lifecycle(monkeypatch):
         # 清理创建的测试方案
         assert tc.delete(f"/api/warmup/plans/{pid}", headers=headers).status_code == 200
         assert tc.delete(f"/api/warmup/plans/{pid2}", headers=headers).status_code == 200
+
+        # 预设模板列表与一键套用接口
+        r_pre = tc.get("/api/warmup/presets", headers=headers)
+        assert r_pre.status_code == 200
+        assert len(r_pre.json()) == 6
+
+        r_apply = tc.post("/api/warmup/presets/douyin_newbie_cold/apply", headers=headers, json={})
+        assert r_apply.status_code == 200
+        pid3 = r_apply.json()["plan"]["id"]
+        assert r_apply.json()["plan"]["enabled"] == 0
+        assert tc.delete(f"/api/warmup/plans/{pid3}", headers=headers).status_code == 200
+
+        r_404 = tc.post("/api/warmup/presets/nonexistent_tpl/apply", headers=headers, json={})
+        assert r_404.status_code == 404
+
+
+def test_warmup_presets_and_idempotent_seeding(isolated_db):
+    presets = warmup_profiles.list_preset_templates()
+    assert len(presets) == 6
+    assert {p["platform"] for p in presets} == {"douyin", "tiktok", "custom"}
+    xhs = warmup_profiles.get_preset_template("custom_xhs_template")
+    assert xhs is not None
+    assert xhs["profile_override"]["android_package"] == "com.xingin.xhs"
+    assert xhs["profile_override"]["ios_bundle_id"] == "com.xingin.discover"
+
+    seeded = warmup.ensure_default_presets()
+    assert len(seeded) == 6
+    assert all(p["enabled"] == 0 for p in seeded)
+
+    # 删除其中一个后再次调用 ensure_default_presets 也不会重复补回或污染用户改动
+    db.delete_warmup_plan(seeded[0]["id"])
+    assert warmup.ensure_default_presets() == []
+    assert len(db.list_warmup_plans()) == 5
+
+    # 通过预设克隆创建同名方案会自动重命名不冲突
+    dup = warmup.create_plan_from_preset("douyin_daily_keepalive")
+    assert "#2" in dup["name"]
+

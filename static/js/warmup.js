@@ -21,6 +21,7 @@
   };
 
   let _snap = { kpi: {}, plans: [], devices: [] };
+  let _presets = [];
   let _editingStages = [];
   let _timer = null;
   let _bound = false;
@@ -604,10 +605,37 @@
     } catch (e) { /* 静默后台轮询失败 */ }
   }
 
+  async function loadPresets() {
+    const sel = $('wu-preset-select');
+    if (!sel) return;
+    try {
+      _presets = await API.get('/api/warmup/presets');
+      sel.innerHTML = (_presets || []).map((p) => (
+        `<option value="${esc(p.id)}" title="${esc(p.description || '')}">${esc(p.name)}</option>`
+      )).join('') || '<option value="">暂无预设模板</option>';
+    } catch (e) { /* ignore */ }
+  }
+
+  async function applySelectedPreset() {
+    const sel = $('wu-preset-select');
+    const presetId = sel ? sel.value : '';
+    if (!presetId) return toast('请先选择一个常用模板', 'warn');
+    try {
+      const r = await API.post(`/api/warmup/presets/${encodeURIComponent(presetId)}/apply`, {});
+      const pid = r && r.plan && r.plan.id;
+      toast(`已生成养号方案「${(r.plan && r.plan.name) || presetId}」，可按需修改设备范围后启动`, 'ok');
+      await refreshStatus();
+      if (pid) await editPlan(pid);
+    } catch (err) {
+      toast(`套用模板失败: ${err.message || err}`, 'error');
+    }
+  }
+
   function bindOnce() {
     if (_bound) return;
     _bound = true;
 
+    if ($('wu-btn-apply-preset')) $('wu-btn-apply-preset').onclick = applySelectedPreset;
     if ($('wu-btn-new')) $('wu-btn-new').onclick = openNewPlan;
     if ($('wu-btn-refresh')) $('wu-btn-refresh').onclick = refreshStatus;
     if ($('wu-btn-stop-all')) $('wu-btn-stop-all').onclick = stopAll;
@@ -721,7 +749,7 @@
       if (subEl) subEl.textContent = '抖音 / TikTok / 自定义跨端分阶段养号、拟人互动、LLM 评论与风控熔断接管';
       bindOnce();
       ensureTicker();
-      await refreshStatus();
+      await Promise.all([refreshStatus(), loadPresets()]);
     },
     refreshStatus,
     openNewPlan,

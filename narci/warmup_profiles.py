@@ -448,3 +448,173 @@ def get_profile(platform: str, override: Optional[dict[str, Any]] = None) -> dic
     if not override:
         return copy.deepcopy(base)
     return _deep_merge(base, override)
+
+
+def _build_preset_templates() -> list[dict[str, Any]]:
+    base_stages = default_stages()
+    ecom_stages = copy.deepcopy(base_stages)
+    # 带货/测评打标：强化垂直搜索、深看、收藏与主页停留
+    ecom_stages[0].update({"daily_watch_min": 25, "max_views": 40, "max_searches": 4, "favorite_rate": 0.08, "max_favorites": 4, "profile_visit_rate": 0.12, "max_profile_visits": 5})
+    ecom_stages[1].update({"daily_watch_min": 45, "session_min": 20, "max_views": 75, "max_searches": 6, "favorite_rate": 0.14, "max_favorites": 10, "profile_visit_rate": 0.18, "max_profile_visits": 12, "deep_min": 25.0, "deep_max": 55.0})
+    ecom_stages[2].update({"daily_watch_min": 60, "session_min": 25, "max_views": 110, "max_searches": 6, "favorite_rate": 0.16, "max_favorites": 15, "profile_visit_rate": 0.20, "max_profile_visits": 15, "deep_min": 25.0, "deep_max": 55.0})
+
+    keepalive_stages = copy.deepcopy(base_stages)
+    for st in keepalive_stages:
+        st.update({
+            "daily_watch_min": 40, "session_min": 20, "max_views": 80, "max_searches": 3,
+            "like_rate": 0.22, "max_likes": 20, "favorite_rate": 0.10, "max_favorites": 8,
+            "follow_rate": 0.05, "max_follows": 4, "profile_visit_rate": 0.14, "max_profile_visits": 10,
+            "comment_read_rate": 0.28, "max_comment_reads": 15,
+            "comment_enabled": True, "comment_rate": 0.08, "max_comments": 4,
+        })
+
+    tiktok_niche_stages = copy.deepcopy(base_stages)
+    tiktok_niche_stages[0].update({"max_searches": 3, "favorite_rate": 0.06, "max_favorites": 3})
+    tiktok_niche_stages[1].update({"daily_watch_min": 40, "max_views": 70, "max_searches": 5, "favorite_rate": 0.12, "max_favorites": 8, "follow_rate": 0.07, "max_follows": 4, "comment_enabled": True, "comment_rate": 0.06, "max_comments": 3})
+    tiktok_niche_stages[2].update({"daily_watch_min": 55, "max_views": 105, "max_searches": 6, "favorite_rate": 0.14, "max_favorites": 12, "follow_rate": 0.08, "max_follows": 6, "comment_enabled": True, "comment_rate": 0.10, "max_comments": 6})
+
+    xhs_stages = copy.deepcopy(base_stages)
+    xhs_stages[0].update({"daily_watch_min": 18, "session_min": 10, "max_views": 30, "max_searches": 2, "favorite_rate": 0.08, "max_favorites": 4})
+    xhs_stages[1].update({"daily_watch_min": 30, "session_min": 15, "max_views": 55, "max_searches": 4, "favorite_rate": 0.14, "max_favorites": 10, "comment_enabled": True, "comment_rate": 0.05, "max_comments": 2})
+    xhs_stages[2].update({"daily_watch_min": 45, "session_min": 20, "max_views": 85, "max_searches": 5, "favorite_rate": 0.16, "max_favorites": 14, "comment_enabled": True, "comment_rate": 0.08, "max_comments": 4})
+
+    return [
+        {
+            "id": "douyin_newbie_cold",
+            "name": "抖音 · 新号 7 天安全冷启动",
+            "platform": "douyin",
+            "description": "适合刚注册或新登录的抖音号：前 3 天仅模拟真人刷视频与极少量点赞（0 关注 0 评论），第 4 天起逐步解锁互动，降低新号风控风险。",
+            "active_windows": default_active_windows(),
+            "stagger_min_sec": 20,
+            "stagger_max_sec": 150,
+            "keywords": ["日常vlog", "美食探店", "周末去哪儿", "生活小技巧", "萌宠日常"],
+            "comments": default_comments("douyin"),
+            "stages": copy.deepcopy(base_stages),
+            "llm_config": default_llm_config(),
+            "profile_override": {},
+            "battery_min": 15,
+            "temp_max": 43.0,
+        },
+        {
+            "id": "douyin_vertical_ecommerce",
+            "name": "抖音 · 垂直带货/测评精准打标",
+            "platform": "douyin",
+            "description": "面向好物分享/家居/数码带货账号：提高垂直关键词搜索频率、延长深看完播与作者主页停留，快速强化推荐流标签权重。",
+            "active_windows": [
+                {"start": "09:30", "end": "12:00"},
+                {"start": "14:00", "end": "17:30"},
+                {"start": "20:00", "end": "23:00"},
+            ],
+            "stagger_min_sec": 25,
+            "stagger_max_sec": 180,
+            "keywords": ["家居好物", "开箱测评", "厨房收纳神器", "高性价比好物", "平价替代"],
+            "comments": [
+                "这个{设计|细节}还挺{实用|贴心}的",
+                "刚好在找{kw}相关的分享，{收藏|马住}了",
+                "看起来{质感|做工}不错，{感谢测评|很有参考价值}",
+            ],
+            "stages": ecom_stages,
+            "llm_config": default_llm_config(),
+            "profile_override": {},
+            "battery_min": 15,
+            "temp_max": 43.0,
+        },
+        {
+            "id": "douyin_daily_keepalive",
+            "name": "抖音 · 成熟老号日常活跃保活",
+            "platform": "douyin",
+            "description": "适合已过冷启动期的矩阵老号：全时段分散保活，均衡执行浏览、点赞、收藏、关注、主页回访及评论区互动（可接 LLM 评论）。",
+            "active_windows": default_active_windows(),
+            "stagger_min_sec": 15,
+            "stagger_max_sec": 120,
+            "keywords": ["热门精选", "行业干货", "真实生活", "今日美食", "城市风光"],
+            "comments": default_comments("douyin"),
+            "stages": keepalive_stages,
+            "llm_config": default_llm_config(),
+            "profile_override": {},
+            "battery_min": 15,
+            "temp_max": 43.0,
+        },
+        {
+            "id": "tiktok_us_cold",
+            "name": "TikTok · 欧美新号安全冷启动 (EN)",
+            "platform": "tiktok",
+            "description": "Conservative 7-day cold start for new TikTok accounts (Android & iOS): English lifestyle search, human swipe cadence, minimal early engagement.",
+            "active_windows": [
+                {"start": "08:30", "end": "11:30"},
+                {"start": "13:30", "end": "17:30"},
+                {"start": "19:30", "end": "23:00"},
+            ],
+            "stagger_min_sec": 30,
+            "stagger_max_sec": 180,
+            "keywords": ["daily vlog", "home cooking", "cozy room", "morning routine", "travel tips"],
+            "comments": default_comments("tiktok"),
+            "stages": copy.deepcopy(base_stages),
+            "llm_config": default_llm_config(),
+            "profile_override": {},
+            "battery_min": 15,
+            "temp_max": 43.0,
+        },
+        {
+            "id": "tiktok_niche_growth",
+            "name": "TikTok · 垂直垂类深度养号 (EN)",
+            "platform": "tiktok",
+            "description": "Interest-targeted TikTok warmup with deeper niche search, bookmarking, creator profile visits, and English template/LLM comment support.",
+            "active_windows": [
+                {"start": "09:00", "end": "12:30"},
+                {"start": "15:00", "end": "18:30"},
+                {"start": "20:00", "end": "23:30"},
+            ],
+            "stagger_min_sec": 20,
+            "stagger_max_sec": 150,
+            "keywords": ["amazon finds", "desk setup", "tech review", "kitchen gadgets", "unboxing"],
+            "comments": [
+                "{Love|Really like} this {setup|pick}, looks {super clean|so practical}!",
+                "Where did you get this {kw}? {Looks awesome|Need one}.",
+                "{Saved|Bookmarked} this for my next upgrade, thanks!",
+            ],
+            "stages": tiktok_niche_stages,
+            "llm_config": default_llm_config(),
+            "profile_override": {},
+            "battery_min": 15,
+            "temp_max": 43.0,
+        },
+        {
+            "id": "custom_xhs_template",
+            "name": "自定义模板 · 小红书双端养号示例",
+            "platform": "custom",
+            "description": "预填小红书 Android 包名与 iOS Bundle ID，支持直接套用或改成任意第三方 App 包名 / 绑定场景编排脚本。",
+            "active_windows": default_active_windows(),
+            "stagger_min_sec": 25,
+            "stagger_max_sec": 150,
+            "keywords": ["穿搭日常", "平价护肤", "家居灵感", "周末咖啡店"],
+            "comments": [
+                "{好好看|太有氛围了}，{码住|收藏}慢慢看",
+                "这组{配色|分享}很{温柔|实用}，感谢分享",
+            ],
+            "stages": xhs_stages,
+            "llm_config": default_llm_config(),
+            "profile_override": {
+                "android_package": "com.xingin.xhs",
+                "ios_bundle_id": "com.xingin.discover",
+            },
+            "battery_min": 15,
+            "temp_max": 43.0,
+        },
+    ]
+
+
+PRESET_TEMPLATES: list[dict[str, Any]] = _build_preset_templates()
+
+
+def list_preset_templates() -> list[dict[str, Any]]:
+    """返回全部预置常用养号方案模板（深拷贝，可安全用于套用与修改）。"""
+    return copy.deepcopy(PRESET_TEMPLATES)
+
+
+def get_preset_template(preset_id: str) -> Optional[dict[str, Any]]:
+    pid = str(preset_id or "").strip()
+    for p in PRESET_TEMPLATES:
+        if p["id"] == pid:
+            return copy.deepcopy(p)
+    return None

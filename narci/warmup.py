@@ -481,8 +481,8 @@ class WarmupManager:
                 skipped.append({"serial": serial, "reason": "done_today"})
                 continue
 
-            delay = 0.0 if (immediate and idx == 0) else (
-                random.uniform(1.0, min(8.0, float(stagger_hi or 5))) if immediate
+            delay = 0.0 if (immediate and (idx == 0 or stagger_hi <= 0)) else (
+                random.uniform(1.0, min(8.0, float(stagger_hi))) if immediate
                 else random.uniform(float(stagger_lo), float(stagger_hi))
             )
             db.upsert_warmup_device_state(
@@ -1153,3 +1153,57 @@ class WarmupManager:
 
 
 warmup_manager = WarmupManager()
+
+
+def _preset_to_db_kwargs(preset: dict, overrides: Optional[dict] = None) -> dict:
+    ov = overrides or {}
+    name = str(ov.get("name") or preset["name"]).strip()
+    target = ov.get("target") if isinstance(ov.get("target"), dict) else {"mode": "all", "serials": [], "group_id": 0}
+    enabled = int(bool(ov.get("enabled", False)))
+    return {
+        "name": name,
+        "platform": str(preset.get("platform") or "douyin"),
+        "enabled": enabled,
+        "target_json": json.dumps(target, ensure_ascii=False),
+        "active_windows_json": json.dumps(preset.get("active_windows") or warmup_profiles.default_active_windows(), ensure_ascii=False),
+        "stagger_min_sec": int(ov.get("stagger_min_sec", preset.get("stagger_min_sec", 15))),
+        "stagger_max_sec": int(ov.get("stagger_max_sec", preset.get("stagger_max_sec", 120))),
+        "keywords_json": json.dumps(ov.get("keywords") or preset.get("keywords") or [], ensure_ascii=False),
+        "comments_json": json.dumps(ov.get("comments") or preset.get("comments") or [], ensure_ascii=False),
+        "stages_json": json.dumps(ov.get("stages") or preset.get("stages") or warmup_profiles.default_stages(), ensure_ascii=False),
+        "llm_config_json": json.dumps(ov.get("llm_config") or preset.get("llm_config") or warmup_profiles.default_llm_config(), ensure_ascii=False),
+        "profile_override_json": json.dumps(ov.get("profile_override") or preset.get("profile_override") or {}, ensure_ascii=False),
+        "battery_min": int(ov.get("battery_min", preset.get("battery_min", 15))),
+        "temp_max": float(ov.get("temp_max", preset.get("temp_max", 43.0))),
+    }
+
+
+def ensure_default_presets(force: bool = False) -> list[dict]:
+    """首次初始化时写入常用养号模板方案（默认不开启自动调度，避免未确认直接开跑）。"""
+    if not force:
+        if db.get_setting("warmup_presets_seeded", "") == "1":
+            return []
+        if db.list_warmup_plans():
+            db.set_setting("warmup_presets_seeded", "1")
+            return []
+    created: list[dict] = []
+    for preset in warmup_profiles.list_preset_templates():
+        created.append(db.create_warmup_plan(**_preset_to_db_kwargs(preset)))
+    db.set_setting("warmup_presets_seeded", "1")
+    return created
+
+
+def create_plan_from_preset(preset_id: str, overrides: Optional[dict] = None) -> dict:
+    """根据预设模板 ID 创建一条可编辑运行的养号方案，重名自动附加后缀。"""
+    preset = warmup_profiles.get_preset_template(preset_id)
+    if not preset:
+        raise ValueError(f"养号预设模板不存在: {preset_id}")
+    kwargs = _preset_to_db_kwargs(preset, overrides=overrides)
+    existing_names = {p["name"] for p in db.list_warmup_plans()}
+    if not (overrides or {}).get("name") and kwargs["name"] in existing_names:
+        base_name = kwargs["name"]
+        idx = 2
+        while f"{base_name} #{idx}" in existing_names:
+            idx += 1
+        kwargs["name"] = f"{base_name} #{idx}"
+    return db.create_warmup_plan(**kwargs)

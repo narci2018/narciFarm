@@ -238,6 +238,10 @@ async def lifespan(app: FastAPI):
     if os.environ.get("NARCI_TEST_MODE"):
         bus.info("测试模式: 跳过后台循环")
     else:
+        with suppress(Exception):
+            seeded = warmup.ensure_default_presets()
+            if seeded:
+                bus.info(f"已初始化 {len(seeded)} 个常用养号模板方案（默认暂停，按需启动）")
         if adb.server_available():
             with suppress(Exception):
                 await adb.ensure_server(force_restart=False)
@@ -3507,6 +3511,21 @@ def _serialize_warmup_payload(body: dict, existing: Optional[dict] = None) -> di
 @app.get("/api/warmup/profiles")
 async def api_warmup_profiles(_=Depends(_auth.require_user)):
     return warmup_profiles.list_profiles()
+
+
+@app.get("/api/warmup/presets")
+async def api_warmup_presets(_=Depends(_auth.require_user)):
+    return warmup_profiles.list_preset_templates()
+
+
+@app.post("/api/warmup/presets/{preset_id}/apply")
+async def api_apply_warmup_preset(preset_id: str, body: dict = None, _=Depends(_auth.require_user)):
+    try:
+        plan = warmup.create_plan_from_preset(preset_id, overrides=body or {})
+        bus.info(f"已套用养号模板[{preset_id}] 创建方案: {plan['name']}")
+        return {"ok": True, "plan": plan}
+    except ValueError as e:
+        raise HTTPException(404, str(e))
 
 
 @app.get("/api/warmup/defaults")
