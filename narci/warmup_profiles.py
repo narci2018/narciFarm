@@ -16,7 +16,11 @@ PROFILES: dict[str, dict[str, Any]] = {
         "name": "抖音 (Douyin)",
         "description": "面向抖音短视频的拟人化浏览、垂直搜索、点赞/收藏/关注/主页停留及评论养号",
         "android_package": "com.ss.android.ugc.aweme",
-        "android_alt_packages": ["com.ss.android.ugc.aweme.lite"],
+        "android_alt_packages": [
+            "com.ss.android.ugc.aweme.lite",
+            "com.ss.android.ugc.live",
+            "com.ss.android.yumme.video",
+        ],
         "ios_bundle_id": "com.ss.iphone.ugc.Aweme",
         "feed_area": {
             "x1_min": 0.42, "x1_max": 0.64,
@@ -597,6 +601,169 @@ def _build_preset_templates() -> list[dict[str, Any]]:
             "profile_override": {
                 "android_package": "com.xingin.xhs",
                 "ios_bundle_id": "com.xingin.discover",
+            },
+            "battery_min": 15,
+            "temp_max": 43.0,
+        },
+        {
+            "id": "custom_douyin_huoshan",
+            "name": "抖音火山版 · 自动养号模板",
+            "platform": "custom",
+            "description": "面向抖音火山版 (com.ss.android.ugc.live) 的三阶段拟人养号，复用抖音互动控件选择器与风控熔断规则。",
+            "active_windows": default_active_windows(),
+            "stagger_min_sec": 20,
+            "stagger_max_sec": 150,
+            "keywords": ["日常记录", "美食做法", "民间手艺", "生活妙招", "风景打卡"],
+            "comments": default_comments("douyin"),
+            "stages": copy.deepcopy(base_stages),
+            "llm_config": default_llm_config(),
+            "profile_override": {
+                "android_package": "com.ss.android.ugc.live",
+                "ios_bundle_id": "com.ss.iphone.ugc.Live",
+                "actions": copy.deepcopy(PROFILES["douyin"]["actions"]),
+                "dismiss_popups": list(PROFILES["douyin"]["dismiss_popups"]),
+                "risk_keywords": list(PROFILES["douyin"]["risk_keywords"]),
+            },
+            "battery_min": 15,
+            "temp_max": 43.0,
+        },
+        {
+            "id": "custom_douyin_jingxuan",
+            "name": "抖音精选 · 自动养号模板",
+            "platform": "custom",
+            "description": "面向抖音精选 (com.ss.android.yumme.video) 中长深度内容养号，适当延长深度观看停留并强化收藏与主页停留。",
+            "active_windows": default_active_windows(),
+            "stagger_min_sec": 20,
+            "stagger_max_sec": 150,
+            "keywords": ["深度科普", "纪录片解说", "数码评测", "读书分享", "效率工具"],
+            "comments": [
+                "{讲得|梳理得}很{透彻|清晰}，收藏慢慢看",
+                "这种{干货|硬核}分享太有收获了，感谢{up主|作者}",
+                "{这个|这段}关于{kw}的观点很受启发",
+            ],
+            "stages": ecom_stages,
+            "llm_config": default_llm_config(),
+            "profile_override": {
+                "android_package": "com.ss.android.yumme.video",
+                "ios_bundle_id": "com.ss.iphone.ugc.AwemeJingxuan",
+                "actions": copy.deepcopy(PROFILES["douyin"]["actions"]),
+                "dismiss_popups": list(PROFILES["douyin"]["dismiss_popups"]),
+                "risk_keywords": list(PROFILES["douyin"]["risk_keywords"]),
+            },
+            "battery_min": 15,
+            "temp_max": 43.0,
+        },
+        {
+            "id": "custom_kuaishou",
+            "name": "快手 · 自动养号模板",
+            "platform": "custom",
+            "description": "面向快手 (com.smile.gifmaker / iOS com.jiangjia.gif) 的专属控件选择器与拟人化刷流、点赞、收藏、关注及评论养号模板。",
+            "active_windows": default_active_windows(),
+            "stagger_min_sec": 20,
+            "stagger_max_sec": 150,
+            "keywords": ["日常vlog", "美食教程", "乡村生活", "好物推荐", "搞笑日常"],
+            "comments": default_comments("douyin"),
+            "stages": copy.deepcopy(base_stages),
+            "llm_config": default_llm_config(),
+            "profile_override": {
+                "android_package": "com.smile.gifmaker",
+                "ios_bundle_id": "com.jiangjia.gif",
+                "actions": {
+                    "search_entry": {
+                        "selectors": [
+                            {"kind": "desc", "value": "搜索", "contains": True},
+                            {"kind": "text", "value": "搜索", "contains": False},
+                        ],
+                        "android_pct": [0.92, 0.065],
+                        "ios_pct": [0.91, 0.072],
+                    },
+                    "search_input": {
+                        "selectors": [
+                            {"kind": "class", "value": "android.widget.EditText", "contains": True},
+                            {"kind": "desc", "value": "搜索", "contains": True},
+                        ],
+                        "android_pct": [0.46, 0.065],
+                        "ios_pct": [0.44, 0.072],
+                    },
+                    "search_submit": {
+                        "selectors": [
+                            {"kind": "text", "value": "搜索", "contains": False},
+                            {"kind": "desc", "value": "搜索", "contains": False},
+                        ],
+                        "android_pct": [0.91, 0.065],
+                        "ios_pct": [0.90, 0.072],
+                    },
+                    "search_result": {"selectors": [], "android_pct": [0.28, 0.35], "ios_pct": [0.28, 0.36]},
+                    "like": {
+                        "selectors": [
+                            {"kind": "desc", "value": "点赞", "contains": True},
+                            {"kind": "desc", "value": "喜欢", "contains": True},
+                        ],
+                        "android_pct": [0.92, 0.56],
+                        "ios_pct": [0.92, 0.55],
+                    },
+                    "favorite": {
+                        "selectors": [
+                            {"kind": "desc", "value": "收藏", "contains": True},
+                        ],
+                        "android_pct": [0.92, 0.72],
+                        "ios_pct": [0.92, 0.71],
+                    },
+                    "follow": {
+                        "selectors": [
+                            {"kind": "desc", "value": "关注", "contains": True},
+                            {"kind": "text", "value": "关注", "contains": False},
+                        ],
+                        "android_pct": [0.92, 0.46],
+                        "ios_pct": [0.92, 0.45],
+                    },
+                    "author_profile": {
+                        "selectors": [
+                            {"kind": "desc", "value": "头像", "contains": True},
+                        ],
+                        "android_pct": [0.92, 0.41],
+                        "ios_pct": [0.92, 0.40],
+                    },
+                    "comment_open": {
+                        "selectors": [
+                            {"kind": "desc", "value": "评论", "contains": True},
+                        ],
+                        "android_pct": [0.92, 0.64],
+                        "ios_pct": [0.92, 0.63],
+                    },
+                    "comment_input": {
+                        "selectors": [
+                            {"kind": "text", "value": "说点什么", "contains": True},
+                            {"kind": "text", "value": "发条评论", "contains": True},
+                            {"kind": "class", "value": "android.widget.EditText", "contains": True},
+                        ],
+                        "android_pct": [0.42, 0.94],
+                        "ios_pct": [0.42, 0.92],
+                    },
+                    "comment_send": {
+                        "selectors": [
+                            {"kind": "text", "value": "发送", "contains": False},
+                            {"kind": "desc", "value": "发送", "contains": True},
+                        ],
+                        "android_pct": [0.91, 0.94],
+                        "ios_pct": [0.91, 0.90],
+                    },
+                    "comment_close": {
+                        "selectors": [{"kind": "desc", "value": "关闭", "contains": True}],
+                        "android_pct": [0.50, 0.14],
+                        "ios_pct": [0.92, 0.30],
+                    },
+                    "back_feed": {
+                        "selectors": [{"kind": "desc", "value": "返回", "contains": True}],
+                        "android_pct": [0.07, 0.07],
+                        "ios_pct": [0.07, 0.07],
+                    },
+                },
+                "dismiss_popups": [
+                    "我知道了", "以后再说", "暂不升级", "暂不更新", "关闭青少年模式",
+                    "跳过", "取消", "仅在使用中允许", "允许", "稍后再说",
+                ],
+                "risk_keywords": list(PROFILES["douyin"]["risk_keywords"]),
             },
             "battery_min": 15,
             "temp_max": 43.0,

@@ -1179,17 +1179,48 @@ def _preset_to_db_kwargs(preset: dict, overrides: Optional[dict] = None) -> dict
     }
 
 
+_LEGACY_PRESET_IDS = [
+    "douyin_newbie_cold",
+    "douyin_vertical_ecommerce",
+    "douyin_daily_keepalive",
+    "tiktok_us_cold",
+    "tiktok_niche_growth",
+    "custom_xhs_template",
+]
+
+
 def ensure_default_presets(force: bool = False) -> list[dict]:
-    """首次初始化时写入常用养号模板方案（默认不开启自动调度，避免未确认直接开跑）。"""
-    if not force:
-        if db.get_setting("warmup_presets_seeded", "") == "1":
-            return []
-        if db.list_warmup_plans():
-            db.set_setting("warmup_presets_seeded", "1")
-            return []
+    """初始化与增量补齐常用养号模板方案（默认不开启自动调度，避免未确认直接开跑）。"""
+    presets = warmup_profiles.list_preset_templates()
+    raw_ids = db.get_setting("warmup_seeded_preset_ids", "")
+    seeded_ids: list[str] = []
+    if raw_ids:
+        with contextlib.suppress(Exception):
+            parsed = json.loads(raw_ids)
+            if isinstance(parsed, list):
+                seeded_ids = [str(x) for x in parsed]
+
+    if not force and not seeded_ids and db.get_setting("warmup_presets_seeded", "") == "1":
+        # 兼容已初始化过前 6 个模板的旧库：仅补齐后续新增模板，不重建用户可能已删除的旧模板
+        seeded_ids = list(_LEGACY_PRESET_IDS)
+
+    seeded_set = set(seeded_ids)
+    existing_names = {p["name"] for p in db.list_warmup_plans()}
     created: list[dict] = []
-    for preset in warmup_profiles.list_preset_templates():
+
+    for preset in presets:
+        pid = preset["id"]
+        if not force and pid in seeded_set:
+            continue
+        if not force and preset["name"] in existing_names:
+            seeded_set.add(pid)
+            continue
         created.append(db.create_warmup_plan(**_preset_to_db_kwargs(preset)))
+        existing_names.add(preset["name"])
+        seeded_set.add(pid)
+
+    all_ids = [p["id"] for p in presets if p["id"] in seeded_set]
+    db.set_setting("warmup_seeded_preset_ids", json.dumps(all_ids, ensure_ascii=False))
     db.set_setting("warmup_presets_seeded", "1")
     return created
 

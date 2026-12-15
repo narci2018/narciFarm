@@ -470,7 +470,7 @@ def test_warmup_rest_api_lifecycle(monkeypatch):
         # 预设模板列表与一键套用接口
         r_pre = tc.get("/api/warmup/presets", headers=headers)
         assert r_pre.status_code == 200
-        assert len(r_pre.json()) == 6
+        assert len(r_pre.json()) == 9
 
         r_apply = tc.post("/api/warmup/presets/douyin_newbie_cold/apply", headers=headers, json={})
         assert r_apply.status_code == 200
@@ -484,24 +484,50 @@ def test_warmup_rest_api_lifecycle(monkeypatch):
 
 def test_warmup_presets_and_idempotent_seeding(isolated_db):
     presets = warmup_profiles.list_preset_templates()
-    assert len(presets) == 6
+    assert len(presets) == 9
     assert {p["platform"] for p in presets} == {"douyin", "tiktok", "custom"}
-    xhs = warmup_profiles.get_preset_template("custom_xhs_template")
-    assert xhs is not None
-    assert xhs["profile_override"]["android_package"] == "com.xingin.xhs"
-    assert xhs["profile_override"]["ios_bundle_id"] == "com.xingin.discover"
+
+    dy_prof = warmup_profiles.get_profile("douyin")
+    assert "com.ss.android.ugc.live" in dy_prof["android_alt_packages"]
+    assert "com.ss.android.yumme.video" in dy_prof["android_alt_packages"]
+
+    for pid, pkg in (
+        ("custom_xhs_template", "com.xingin.xhs"),
+        ("custom_douyin_huoshan", "com.ss.android.ugc.live"),
+        ("custom_douyin_jingxuan", "com.ss.android.yumme.video"),
+        ("custom_kuaishou", "com.smile.gifmaker"),
+    ):
+        tpl = warmup_profiles.get_preset_template(pid)
+        assert tpl is not None
+        assert tpl["profile_override"]["android_package"] == pkg
+
+    assert warmup_profiles.get_preset_template("custom_kuaishou")["profile_override"]["actions"]["like"]["android_pct"]
 
     seeded = warmup.ensure_default_presets()
-    assert len(seeded) == 6
+    assert len(seeded) == 9
     assert all(p["enabled"] == 0 for p in seeded)
 
     # 删除其中一个后再次调用 ensure_default_presets 也不会重复补回或污染用户改动
     db.delete_warmup_plan(seeded[0]["id"])
     assert warmup.ensure_default_presets() == []
-    assert len(db.list_warmup_plans()) == 5
+    assert len(db.list_warmup_plans()) == 8
+
+    # 模拟从旧版 6 模板数据库升级：仅增量补充新增的 3 个模板（火山版/抖音精选/快手）
+    for p in db.list_warmup_plans():
+        db.delete_warmup_plan(p["id"])
+    db.set_setting("warmup_seeded_preset_ids", "")
+    db.set_setting("warmup_presets_seeded", "1")
+    upgraded = warmup.ensure_default_presets()
+    assert len(upgraded) == 3
+    assert {p["name"] for p in upgraded} == {
+        "抖音火山版 · 自动养号模板",
+        "抖音精选 · 自动养号模板",
+        "快手 · 自动养号模板",
+    }
+    assert warmup.ensure_default_presets() == []
 
     # 通过预设克隆创建同名方案会自动重命名不冲突
-    dup = warmup.create_plan_from_preset("douyin_daily_keepalive")
+    dup = warmup.create_plan_from_preset("custom_kuaishou")
     assert "#2" in dup["name"]
 
 
