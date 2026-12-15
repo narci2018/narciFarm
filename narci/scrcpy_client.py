@@ -22,8 +22,8 @@ _open_server_jars: set[str] = set()  # 已推送过 jar 的设备 serial
 _push_tasks: dict[str, asyncio.Task] = {}  # 进行中的推送任务（防止预推送与打开投屏并发推同一文件）
 
 
-async def _jar_push_task(serial: str) -> asyncio.Task:
-    """获取该设备的 jar 推送任务: 已推送→已完成占位; 进行中→复用同一任务(防竞态)。"""
+def _jar_push_task(serial: str) -> asyncio.Task:
+    """获取该设备的 jar 推送任务: 已校验→立即完成占位; 进行中→复用同一任务(防竞态)。"""
     if serial in _open_server_jars:
         async def _noop():
             return None
@@ -34,10 +34,27 @@ async def _jar_push_task(serial: str) -> asyncio.Task:
 
     async def _do() -> None:
         try:
-            await adb.push(serial, str(SERVER_JAR), REMOTE_JAR_PATH, timeout=60)
+            expected_size = SERVER_JAR.stat().st_size if SERVER_JAR.exists() else 0
+            if expected_size > 0:
+                with suppress(Exception):
+                    rc, out = await adb.shell(serial, f"wc -c < {REMOTE_JAR_PATH} 2>/dev/null || echo 0", timeout=6)
+                    if rc == 0 and out.strip().isdigit() and int(out.strip()) == expected_size:
+                        _open_server_jars.add(serial)
+                        return
+            tmp_remote = f"{REMOTE_JAR_PATH}.tmp"
+            await adb.push(serial, str(SERVER_JAR), tmp_remote, timeout=60)
+            rc, out = await adb.shell(
+                serial,
+                f"chmod 444 {tmp_remote} 2>/dev/null; mv -f {tmp_remote} {REMOTE_JAR_PATH}",
+                timeout=8,
+            )
+            if rc != 0:
+                raise ScrcpyClientError(f"部署 scrcpy-server 失败(rc={rc}): {out.strip()}")
             _open_server_jars.add(serial)
-        except Exception as e:
-            bus.warn(f"[{serial}] 预推送 scrcpy-server 失败: {e}")
+        finally:
+            cur = asyncio.current_task()
+            if cur is not None and _push_tasks.get(serial) is cur:
+                _push_tasks.pop(serial, None)
 
     t = asyncio.create_task(_do())
     _push_tasks[serial] = t
@@ -46,7 +63,10 @@ async def _jar_push_task(serial: str) -> asyncio.Task:
 
 async def ensure_jar_pushed(serial: str) -> None:
     """预推送 scrcpy-server（发现设备时后台调用），打开投屏即省去一次 push。"""
-    await _jar_push_task(serial)
+    try:
+        await _jar_push_task(serial)
+    except Exception as e:
+        bus.warn(f"[{serial}] 预推送 scrcpy-server 失败: {e}")
 
 
 class ScrcpyClientError(Exception):
@@ -63,13 +83,16 @@ async def _free_port() -> int:
 
 
 async def _connect_with_retry(port: int, *, expect_dummy: bool,
-                              attempts: int = 25, delay: float = 0.4) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    """连接 adb forward 端口。设备端 server 未就绪时 adb 会立即断开，需重试。
+                              attempts: int = 25, delay: float = 0.4,
+                              proc: Optional[asyncio.subprocess.Process] = None) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """连接 adb forward 端口。设备端 server 未就绪时 adb 会立即断开，需重试；进程提前退出时立即失败。
 
     expect_dummy: tunnel_forward 模式下 server 会在第一个 socket 上先写一个 0x00。
     """
     last_err: Optional[Exception] = None
     for _ in range(attempts):
+        if proc is not None and proc.returncode is not None:
+            raise ScrcpyClientError(f"scrcpy server 已提前退出(rc={proc.returncode})")
         try:
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             sock = writer.get_extra_info("socket")
@@ -83,6 +106,8 @@ async def _connect_with_retry(port: int, *, expect_dummy: bool,
             return reader, writer
         except (ConnectionError, OSError, asyncio.TimeoutError, asyncio.IncompleteReadError) as e:
             last_err = e
+            if proc is not None and proc.returncode is not None:
+                raise ScrcpyClientError(f"scrcpy server 已提前退出(rc={proc.returncode})") from e
             await asyncio.sleep(delay)
     raise ScrcpyClientError(f"连接 scrcpy 隧道失败(127.0.0.1:{port}): {last_err}")
 
@@ -176,10 +201,10 @@ class ScrcpyClient:
         await _mark("server进程启动")
 
         try:
-            self._video = await _connect_with_retry(self._port, expect_dummy=True, attempts=12)
+            self._video = await _connect_with_retry(self._port, expect_dummy=True, attempts=12, proc=self._proc)
             if self.control_enabled:
                 # server 在 accept 视频 socket 后才 accept 控制 socket，紧随其后连接即可
-                self._control = await _connect_with_retry(self._port, expect_dummy=False, attempts=8)
+                self._control = await _connect_with_retry(self._port, expect_dummy=False, attempts=8, proc=self._proc)
             await _mark("隧道连接")
             meta = await asyncio.wait_for(self._video[0].readexactly(DEVICE_META_LEN), timeout=5)
             self.device_name = meta.rstrip(b"\x00").decode("utf-8", "replace")

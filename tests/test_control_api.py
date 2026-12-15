@@ -226,3 +226,56 @@ def test_ws_mirror_uses_wifi_adb_presets_and_accepts_quality_action(api):
     finally:
         monkeypatch.undo()
 
+
+def test_jar_push_task_actually_awaits_push_and_atomic_mv(monkeypatch, tmp_path):
+    """回归测试: _jar_push_task 必须真正等待 adb.push + 原子部署完成再返回，防止 Wi-Fi 下 app_process 读到半截 jar 报 rc=134。"""
+    import asyncio
+    from narci import adb, scrcpy_client as sc
+
+    serial = "WIFI_TEST_1:5555"
+    fake_jar = tmp_path / "scrcpy-server.jar"
+    fake_jar.write_bytes(b"J" * 1234)
+
+    monkeypatch.setattr(sc, "SERVER_JAR", fake_jar)
+    sc._open_server_jars.discard(serial)
+    sc._push_tasks.pop(serial, None)
+
+    state = {"pushed": False, "remote_size": 0, "push_calls": 0, "shell_cmds": []}
+
+    async def fake_shell(s, cmd, timeout=20):
+        state["shell_cmds"].append(cmd)
+        if "wc -c" in cmd:
+            return 0, str(state["remote_size"])
+        if "mv -f" in cmd:
+            state["remote_size"] = 1234
+            return 0, ""
+        return 0, ""
+
+    async def fake_push(s, local, remote, timeout=60):
+        assert remote.endswith(".tmp")
+        state["push_calls"] += 1
+        await asyncio.sleep(0.05)
+        state["pushed"] = True
+
+    monkeypatch.setattr(adb, "shell", fake_shell)
+    monkeypatch.setattr(adb, "push", fake_push)
+
+    async def run_check():
+        await sc._jar_push_task(serial)
+        assert state["pushed"] is True
+        assert state["push_calls"] == 1
+        assert serial in sc._open_server_jars
+
+        # 模拟重启后进程缓存清空但手机侧文件大小已一致 -> 跳过 adb.push
+        sc._open_server_jars.discard(serial)
+        await sc._jar_push_task(serial)
+        assert state["push_calls"] == 1
+        assert serial in sc._open_server_jars
+
+    try:
+        asyncio.run(run_check())
+    finally:
+        sc._open_server_jars.discard(serial)
+        sc._push_tasks.pop(serial, None)
+
+
