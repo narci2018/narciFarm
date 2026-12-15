@@ -349,7 +349,7 @@ class Mirror {
     // 解码积压时跳 P 帧并等下一关键帧（保持低延迟且不破坏 GOP 参考链）
     if (key) {
       this._needKeyFrame = false;
-    } else if (this._needKeyFrame || this.decoder.decodeQueueSize > 3) {
+    } else if (this._needKeyFrame || this.decoder.decodeQueueSize > 12) {
       this._needKeyFrame = true;
       this.dropped++;
       return;

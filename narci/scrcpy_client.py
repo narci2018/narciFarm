@@ -72,6 +72,10 @@ async def _connect_with_retry(port: int, *, expect_dummy: bool,
     for _ in range(attempts):
         try:
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            sock = writer.get_extra_info("socket")
+            if sock is not None:
+                with suppress(OSError):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             if expect_dummy:
                 dummy = await asyncio.wait_for(reader.readexactly(1), timeout=3)
                 if dummy != b"\x00":
@@ -92,12 +96,13 @@ class ScrcpyClient:
 
     def __init__(self, serial: str, *, max_size: int = MAX_SIZE,
                  video_bit_rate: int = VIDEO_BITRATE, max_fps: int = MAX_FPS,
-                 control: bool = True) -> None:
+                 control: bool = True, i_frame_interval: int = 2) -> None:
         self.serial = serial
         self.max_size = max_size
         self.video_bit_rate = video_bit_rate
         self.max_fps = max_fps
         self.control_enabled = control
+        self.i_frame_interval = max(1, int(i_frame_interval))
 
         self.device_name = ""
         self.width = 0
@@ -158,6 +163,7 @@ class ScrcpyClient:
             f"tunnel_forward=true audio=false video=true control={'true' if self.control_enabled else 'false'} "
             f"scid={self._scid:x} log_level=warn "
             f"max_size={self.max_size} video_bit_rate={self.video_bit_rate} max_fps={self.max_fps} "
+            f"video_codec_options=i-frame-interval:int={self.i_frame_interval} "
             f"cleanup=false power_on=false clipboard_autosync=false "
             f"send_dummy_byte=true send_device_meta=true send_stream_meta=true send_frame_meta=true"
         )
@@ -366,7 +372,7 @@ class StreamHub:
     def subscribe(self, serial: str) -> asyncio.Queue:
         """注册观看者; 补发启动早期(订阅建立前)到达的关键项(配置包/会话包),
         否则首个观看者会丢失 SPS/PPS 配置导致黑屏。"""
-        q: asyncio.Queue = asyncio.Queue(maxsize=240)
+        q: asyncio.Queue = asyncio.Queue(maxsize=60)
         self._subscribers.setdefault(serial, set()).add(q)
         for item in self._replay.pop(serial, ()):
             try:
@@ -406,18 +412,23 @@ class StreamHub:
                     # 订阅尚未建立(客户端刚启动): 缓存关键项, 订阅时补发
                     self._replay.setdefault(serial, deque(maxlen=6)).append(item)
                 for q in qs:
-                    try:
+                    if q.full():
+                        # 队列满: 丢最旧帧再补最新帧（尽量保留 SPS/PPS 配置包 0x03，保证延迟有界）
+                        evicted = None
+                        with suppress(asyncio.QueueEmpty):
+                            evicted = q.get_nowait()
+                        if (
+                            evicted is not None
+                            and evicted[0] == "bin"
+                            and len(evicted[1]) > 0
+                            and evicted[1][0] == 3
+                        ):
+                            with suppress(asyncio.QueueEmpty):
+                                q.get_nowait()
+                            with suppress(asyncio.QueueFull):
+                                q.put_nowait(evicted)
+                    with suppress(asyncio.QueueFull):
                         q.put_nowait(item)
-                    except asyncio.QueueFull:
-                        # 队列满: 丢最旧帧再补最新帧（保证延迟有界, 不越积越旧）
-                        try:
-                            q.get_nowait()
-                        except asyncio.QueueEmpty:
-                            pass
-                        try:
-                            q.put_nowait(item)
-                        except asyncio.QueueFull:
-                            pass
 
             async def _on_session(w: int, h: int) -> None:
                 _fanout(("json", {"type": "session", "width": w, "height": h}))

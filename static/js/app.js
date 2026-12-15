@@ -241,6 +241,8 @@ async function pollStreamStats() {
 function snapshotTicker() {
   if (!$('tab-overview').classList.contains('active')) return;
   if (document.hidden) return;
+  const mm = $('mirror-modal');
+  if (mm && !mm.classList.contains('hidden')) return;
   if (!$('ov-autorefresh').checked) return;
   const interval = (State.settings.snapshot_interval || 4) * 1000;
   const now = Date.now();
@@ -1138,9 +1140,16 @@ function openMirror(serial, opts = {}) {
   $('mm-quality').onchange = () => {
     const q = $('mm-quality').value;
     localStorage.setItem(`narciFarm.quality.${serial}`, q);
-    if (State.mirror && State.mirror.ws && State.mirror.ws.readyState === 1) {
-      State.mirror.ws.send(JSON.stringify({ action: 'quality', quality: q }));
+    if (String(serial || '').startsWith('ios:')) {
+      if (State.mirror && State.mirror.ws && State.mirror.ws.readyState === 1) {
+        State.mirror.ws.send(JSON.stringify({ action: 'quality', quality: q }));
+      }
+      return;
     }
+    // Android ADB / APK 画质切换需要重新下发流参数并重连实时流
+    const bc = $('mm-broadcast').checked;
+    closeMirror();
+    openMirror(serial, { defaultBroadcast: bc });
   };
   $('mm-direct').checked = localStorage.getItem('narciFarm.direct') !== '0';
   $('mm-direct').onchange = () => localStorage.setItem('narciFarm.direct', $('mm-direct').checked ? '1' : '0');

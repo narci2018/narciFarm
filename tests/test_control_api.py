@@ -161,3 +161,68 @@ def test_ws_rejects_injection_actions(api):
                 assert "/api/input" in msg["msg"]
     finally:
         monkeypatch.undo()
+
+
+def test_ws_mirror_uses_wifi_adb_presets_and_accepts_quality_action(api):
+    """Wi-Fi ADB 设备应采用更低码率+短关键帧间隔以消除卡顿，且 quality 指令不报错断流。"""
+    tc, _, headers = api
+    recorded = []
+
+    class FakeClient:
+        serial = "FAKE"
+        control_enabled = True
+        running = True
+        width = 800
+        height = 1778
+        device_name = "wifi-phone"
+        frames = 12
+
+        def fps(self):
+            return 25.0
+
+    class RecordingHub:
+        async def acquire(self, serial, **kwargs):
+            recorded.append((serial, kwargs))
+            return FakeClient()
+
+        def subscribe(self, serial):
+            import asyncio
+            return asyncio.Queue()
+
+        def unsubscribe(self, serial, q):
+            pass
+
+        def refs(self, serial):
+            return 1
+
+        async def release(self, serial):
+            pass
+
+        async def stop_all(self):
+            pass
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(nm, "hub", RecordingHub())
+    token = headers["Authorization"].split(" ")[1]
+    try:
+        with TestClient(nm.app) as client:
+            with client.websocket_connect(f"/ws/mirror/192.168.11.43:5555?control=1&quality=medium&token={token}") as ws:
+                ws.receive_json()  # session
+                ws.receive_json()  # device
+                ws.send_json({"action": "quality", "quality": "low"})
+                ws.send_json({"action": "stats"})
+                msg = ws.receive_json()
+                assert msg["type"] == "stats"
+                assert msg["frames"] == 12
+
+            with client.websocket_connect(f"/ws/mirror/USB12345?control=1&quality=medium&token={token}") as ws:
+                ws.receive_json()  # session
+                ws.receive_json()  # device
+
+        assert recorded[0][0] == "192.168.11.43:5555"
+        assert recorded[0][1] == {"control": True, "max_size": 800, "video_bit_rate": 1500000, "max_fps": 25, "i_frame_interval": 2}
+        assert recorded[1][0] == "USB12345"
+        assert recorded[1][1] == {"control": True, "max_size": 960, "video_bit_rate": 4000000, "max_fps": 30, "i_frame_interval": 2}
+    finally:
+        monkeypatch.undo()
+

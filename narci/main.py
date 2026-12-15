@@ -1724,12 +1724,19 @@ async def ws_mirror(ws: WebSocket, serial: str):
     control = ws.query_params.get("control", "1") != "0"
     quality = ws.query_params.get("quality", "medium")
     presets = {
-        "high": {"max_size": 1280, "video_bit_rate": 8000000, "max_fps": 30},
-        "medium": {"max_size": 960, "video_bit_rate": 4000000, "max_fps": 30},
-        "low": {"max_size": 640, "video_bit_rate": 2000000, "max_fps": 24},
+        "high": {"max_size": 1280, "video_bit_rate": 8000000, "max_fps": 30, "i_frame_interval": 2},
+        "medium": {"max_size": 960, "video_bit_rate": 4000000, "max_fps": 30, "i_frame_interval": 2},
+        "low": {"max_size": 640, "video_bit_rate": 2000000, "max_fps": 24, "i_frame_interval": 2},
     }
+    wifi_presets = {
+        "high": {"max_size": 1080, "video_bit_rate": 3000000, "max_fps": 30, "i_frame_interval": 2},
+        "medium": {"max_size": 800, "video_bit_rate": 1500000, "max_fps": 25, "i_frame_interval": 2},
+        "low": {"max_size": 640, "video_bit_rate": 800000, "max_fps": 20, "i_frame_interval": 1},
+    }
+    is_wifi_adb = ":" in serial
+    active_presets = wifi_presets if is_wifi_adb else presets
     try:
-        client = await hub.acquire(serial, control=control, **presets.get(quality, presets["medium"]))
+        client = await hub.acquire(serial, control=control, **active_presets.get(quality, active_presets["medium"]))
     except Exception as e:  # noqa: BLE001 - 任何连接失败都必须可见：写日志 + 回前端错误帧
         bus.error(f"[{serial}] 投屏连接失败: {type(e).__name__}: {e}")
         with suppress(Exception):
@@ -1829,6 +1836,9 @@ async def _handle_ws_command(
                 await ws.send_json(payload)
         else:
             await ws.send_json(payload)
+        return
+
+    if action == "quality":
         return
 
     if action == "screen_power":
