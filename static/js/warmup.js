@@ -117,10 +117,15 @@
     }
     const editingId = Number(($('wu-ed-id') || {}).value || 0);
     list.innerHTML = plans.map((p) => {
-      const winBadge = p.enabled
-        ? (p.in_window ? '<span class="wu-pill ok">时段内</span>' : '<span class="wu-pill">休眠时段</span>')
-        : '<span class="wu-pill warn">已停用</span>';
-      const runBadge = p.running_count > 0 ? `<span class="wu-pill accent">${p.running_count} 运行中</span>` : '';
+      let statusBadges = '';
+      if (p.running_count > 0) {
+        statusBadges = `<span class="wu-pill accent">${p.running_count} 运行中</span>` +
+          (p.enabled ? '<span class="wu-pill ok">自动调度</span>' : '<span class="wu-pill">手动运行</span>');
+      } else {
+        statusBadges = p.enabled
+          ? (p.in_window ? '<span class="wu-pill ok">自动调度 · 时段内</span>' : '<span class="wu-pill">自动调度 · 休眠中</span>')
+          : '<span class="wu-pill warn">未启用定时</span>';
+      }
       return `
         <div class="wu-plan-card ${editingId === p.id ? 'active' : ''}" data-plan-id="${p.id}">
           <div class="wu-plan-top">
@@ -128,7 +133,7 @@
             <span class="wu-pill">${esc(p.platform.toUpperCase())}</span>
           </div>
           <div class="wu-plan-meta">
-            ${winBadge} ${runBadge}
+            ${statusBadges}
             <span class="mono">设备 ${p.device_count} · 错峰 ${p.stagger_min_sec}~${p.stagger_max_sec}s</span>
           </div>
           <div class="wu-plan-actions">

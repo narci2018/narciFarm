@@ -452,6 +452,8 @@ class WarmupManager:
         plan = db.get_warmup_plan(int(plan_id))
         if not plan:
             raise ValueError(f"养号方案不存在: id={plan_id}")
+        if not plan.get("enabled"):
+            plan = db.update_warmup_plan(int(plan_id), enabled=1) or plan
         target_serials = serials if serials is not None else await self.resolve_targets(plan)
         if not target_serials:
             return {"started": [], "skipped": [], "reason": "目标设备列表为空"}

@@ -253,6 +253,7 @@ def test_warmup_session_cross_platform_all_interactions(isolated_db, monkeypatch
     plan = db.create_warmup_plan(
         name=f"跨端测试_{serial}",
         platform="douyin",
+        enabled=0,
         target_json=json.dumps({"mode": "serials", "serials": [serial]}),
         stages_json=json.dumps(stages),
         keywords_json=json.dumps(["美食"]),
@@ -286,6 +287,7 @@ def test_warmup_session_cross_platform_all_interactions(isolated_db, monkeypatch
 
     asyncio.run(_run())
 
+    assert db.get_warmup_plan(plan["id"])["enabled"] == 1
     assert launched == [(serial, expected_pkg)]
     assert stopped == [(serial, expected_pkg)]
     assert len(taps) > 5

@@ -1329,7 +1329,10 @@ body.is-electron .shutdown-page { height: calc(100dvh - 34px); }
 .wu-pill.bad { color: var(--bad); background: var(--bad-soft); border-color: rgba(239, 68, 68, 0.30); }
 .wu-pill.accent { color: var(--accent); background: var(--accent-soft); border-color: var(--accent-ring); }
 .wu-table-wrap { width: 100%; overflow-x: auto; }
+.wu-dev-table th { white-space: nowrap; }
 .wu-dev-table td { vertical-align: top; }
+.wu-dev-table th:nth-child(2), .wu-dev-table td:nth-child(2) { min-width: 130px; }
+.wu-dev-table th:nth-child(3), .wu-dev-table td:nth-child(3) { min-width: 150px; }
 .wu-quota-grid {
   display: grid; grid-template-columns: repeat(2, minmax(95px, 1fr));
   gap: 4px 10px; font-size: 11px; font-variant-numeric: tabular-nums;
