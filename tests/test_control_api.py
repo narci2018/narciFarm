@@ -279,3 +279,44 @@ def test_jar_push_task_actually_awaits_push_and_atomic_mv(monkeypatch, tmp_path)
         sc._push_tasks.pop(serial, None)
 
 
+def test_scrcpy_server_args_compact_for_samsung_android9():
+    """回归测试: app_process 命令行必须精简在 230B 内，防止三星 Android 9 ACodec::configureCodec 栈溢出 SIGBUS。"""
+    from narci import scrcpy_client as sc
+
+    client = sc.ScrcpyClient("192.168.11.60:5555", max_size=1080, video_bit_rate=3000000, max_fps=30, control=True)
+    client._scid = 0x1234ABCD
+    args = client._build_server_args(compact=False).split("app_process ", 1)[1]
+    assert len(args) < 230
+    assert "send_dummy_byte=true" not in args
+    assert "send_device_meta=true" not in args
+
+    compact_args = client._build_server_args(compact=True).split("app_process ", 1)[1]
+    assert len(compact_args) < 190
+    assert "video_codec_options" not in compact_args
+
+
+def test_scrcpy_start_retries_compact_and_fails_fast(monkeypatch):
+    """回归测试: server 提前退出时 _start_once 不得干等 8s 并返回死会话，应触发极简重试并快速抛错。"""
+    import asyncio
+    from narci import scrcpy_client as sc
+
+    client = sc.ScrcpyClient("192.168.11.50:5555")
+    attempts = []
+
+    async def fake_start_once(*, compact=False):
+        attempts.append(compact)
+        client._stopped.set()
+        client._close_reason = "视频流中断"
+        raise sc.ScrcpyClientError("视频流中断")
+
+    monkeypatch.setattr(client, "_start_once", fake_start_once)
+
+    async def run_check():
+        with pytest.raises(sc.ScrcpyClientError, match="视频流中断"):
+            await client.start()
+
+    asyncio.run(run_check())
+    assert attempts == [False, True]
+
+
+

@@ -148,8 +148,10 @@ class ScrcpyClient:
         self._tasks: list[asyncio.Task] = []
         self._send_lock = asyncio.Lock()
         self._closing = False
-        # 标记 scrcpy server 是否已完全就绪（视频流开始发送数据）
+        self._close_reason = ""
+        # 标记 scrcpy server 是否已完全就绪（视频流开始发送数据）或已停止
         self._ready = asyncio.Event()
+        self._stopped = asyncio.Event()
 
     @property
     def running(self) -> bool:
@@ -157,12 +159,49 @@ class ScrcpyClient:
 
     # ---------- 生命周期 ----------
 
+    def _build_server_args(self, *, compact: bool = False) -> str:
+        # 三星 Android 9 (如 SM-N9500/U/U1) 等机型 libstagefright ACodec::configureCodec
+        # 会将 /proc/self/cmdline 拷入约 256B 的栈缓冲区，参数过长会触发 SIGBUS/SIGSEGV。
+        # 因此仅传非默认参数，保持整条命令行精简在安全长度以内；compact 模式进一步省略可选编解码项。
+        ctrl_arg = "" if self.control_enabled else " control=false"
+        codec_opt = "" if compact else f" video_codec_options=i-frame-interval:int={self.i_frame_interval}"
+        return (
+            f"CLASSPATH={REMOTE_JAR_PATH} app_process / com.genymobile.scrcpy.Server {SERVER_VERSION} "
+            f"tunnel_forward=true audio=false{ctrl_arg} "
+            f"scid={self._scid:x} log_level=warn "
+            f"max_size={self.max_size} video_bit_rate={self.video_bit_rate} max_fps={self.max_fps}"
+            f"{codec_opt} cleanup=false power_on=false"
+        )
+
     async def start(self) -> None:
         if self.running:
             return
         if not SERVER_JAR.exists():
             raise ScrcpyClientError(f"缺少 scrcpy-server: {SERVER_JAR}，请先运行 scripts/fetch_scrcpy_server.py")
 
+        try:
+            await self._start_once(compact=False)
+        except ScrcpyClientError as first_err:
+            msg = str(first_err)
+            if any(k in msg for k in ("退出", "SIGBUS", "SIGSEGV", "Bus error", "Segmentation", "中断", "异常")):
+                bus.warn(f"[{self.serial}] 标准参数启动失败({msg})，自动切换极简兼容参数重试...")
+                self._reset_for_retry()
+                await self._start_once(compact=True)
+            else:
+                raise
+
+    def _reset_for_retry(self) -> None:
+        self._proc = None
+        self._video = None
+        self._control = None
+        self._port = 0
+        self._tasks.clear()
+        self._closing = False
+        self._close_reason = ""
+        self._ready.clear()
+        self._stopped.clear()
+
+    async def _start_once(self, *, compact: bool = False) -> None:
         # 分阶段计时（定位"投屏加载慢"瓶颈；日志与网页日志页同步输出）
         t0 = time.monotonic()
         marks: dict[str, float] = {}
@@ -183,15 +222,7 @@ class ScrcpyClient:
         await adb.add_forward(self.serial, self._port, socket_name)
         await _mark("端口转发")
 
-        server_args = (
-            f"CLASSPATH={REMOTE_JAR_PATH} app_process / com.genymobile.scrcpy.Server {SERVER_VERSION} "
-            f"tunnel_forward=true audio=false video=true control={'true' if self.control_enabled else 'false'} "
-            f"scid={self._scid:x} log_level=warn "
-            f"max_size={self.max_size} video_bit_rate={self.video_bit_rate} max_fps={self.max_fps} "
-            f"video_codec_options=i-frame-interval:int={self.i_frame_interval} "
-            f"cleanup=false power_on=false clipboard_autosync=false "
-            f"send_dummy_byte=true send_device_meta=true send_stream_meta=true send_frame_meta=true"
-        )
+        server_args = self._build_server_args(compact=compact)
         self._proc = await asyncio.create_subprocess_exec(
             adb.ADB_PATH, "-s", self.serial, "shell", server_args,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
@@ -221,13 +252,27 @@ class ScrcpyClient:
             self._tasks.append(asyncio.create_task(self._read_control_loop()))
         await _mark("读流就绪")
 
-        # 等待 scrcpy server 完全就绪：视频配置/首帧到达即继续（消除前端空等）
-        # asyncio.Event.wait() 是协程，直接用 asyncio.wait_for 限时，无需线程池
+        # 等待 scrcpy server 完全就绪或提前退出（消除崩溃时白等 8 秒并返回死会话的卡死问题）
+        ready_task = asyncio.create_task(self._ready.wait())
+        stopped_task = asyncio.create_task(self._stopped.wait())
         try:
-            await asyncio.wait_for(self._ready.wait(), timeout=8)
+            done, pending = await asyncio.wait(
+                {ready_task, stopped_task},
+                timeout=8.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
         except Exception:
-            pass
+            ready_task.cancel()
+            stopped_task.cancel()
         await _mark("首帧/配置到达")
+
+        if self._stopped.is_set() or self._closing or not self.running:
+            reason = self._close_reason or "scrcpy server 未输出视频流即退出"
+            await self.stop(reason)
+            raise ScrcpyClientError(reason)
+
         if not self._ready.is_set():
             bus.warn(f"[{self.serial}] scrcpy server 就绪超时（8 秒），但继续提供服务")
 
@@ -242,6 +287,9 @@ class ScrcpyClient:
         if self._closing:
             return
         self._closing = True
+        if not self._close_reason:
+            self._close_reason = reason
+        self._stopped.set()
         for pair in (self._video, self._control):
             if pair:
                 try:
@@ -319,14 +367,9 @@ class ScrcpyClient:
                         self._ready.set()
         except asyncio.CancelledError:
             raise
-        except Exception as e:
-            if not self._closing:
-                await self.stop(f"视频流异常: {e}")
         except asyncio.IncompleteReadError:
             if not self._closing:
                 await self.stop("视频流中断")
-        except asyncio.CancelledError:
-            pass
         except Exception as e:
             if not self._closing:
                 await self.stop(f"视频流异常: {e}")

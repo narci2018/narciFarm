@@ -29,16 +29,19 @@ document.addEventListener('narci:analytics-ready', bootAnalytics);
 
 // ---------- 初始化 ----------
 
-async function init() {
-  await initAuth();
-  try { State.settings = await API.get('/api/settings'); } catch (e) {}
-  // 使用分析：默认关闭，用户勾选「使用分析」后才初始化（见 analytics.js）
+async function loadSettings() {
+  try { State.settings = await API.get('/api/settings'); } catch (e) { return; }
   State.settingsLoaded = true;
   bootAnalytics();
   $('st-adb').classList.toggle('on', !!State.settings.adb_ok);
   $('st-jar').classList.toggle('on', !!State.settings.server_jar_ok);
   if (!State.settings.adb_ok) toast('未找到 adb，请设置 NARCI_ADB 环境变量', 'error');
   if (!State.settings.server_jar_ok) toast('缺少 scrcpy-server.jar，运行 scripts/fetch_scrcpy_server.py', 'error', 8000);
+}
+
+async function init() {
+  await initAuth();
+  if (State.user) await loadSettings();
 
   // 同步版本号（若服务端 __version__ 已更新则会自动生效）
   try { const v = await API.get('/api/version'); State.version = String(v.version || '?'); $('st-version').textContent = State.version; } catch (e) { $('st-version').textContent = '?'; }
@@ -1688,6 +1691,7 @@ function showMain() {
     badge.className = 'hint ' + (State.user.role === 'admin' ? 'ok' : '');
   }
   $('tab-team-btn').classList.toggle('hidden', State.user.role !== 'admin');
+  loadSettings();
   if (!State._inited) {
     State._inited = true;
     startDataPolling();
