@@ -410,6 +410,7 @@ def _scan_once_for_otp(
     existing_uids: Optional[set[str]] = None,
     sender_keywords: tuple[str, ...] = DEFAULT_SENDER_KEYWORDS,
     timeout: float = 15.0,
+    progress_out: Optional[dict[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
     client: Optional[imaplib.IMAP4] = None
     try:
@@ -419,12 +420,21 @@ def _scan_once_for_otp(
             return None
         typ, data = client.uid("SEARCH", None, "ALL")
         if typ != "OK" or not data or not data[0]:
+            if progress_out is not None:
+                progress_out.update({"protocol": proto, "inbox_count": 0, "new_count": 0})
             return None
         all_uids = data[0].decode("ascii", errors="ignore").split()
         if existing_uids is not None:
             candidate_uids = [u for u in all_uids if u not in existing_uids]
         else:
             candidate_uids = all_uids[-15:]
+
+        if progress_out is not None:
+            progress_out.update({
+                "protocol": proto,
+                "inbox_count": len(all_uids),
+                "new_count": len(candidate_uids),
+            })
 
         # 最新邮件优先检查
         has_plus_alias = "+" in (target_email or "")
@@ -441,7 +451,8 @@ def _scan_once_for_otp(
                 continue
             msg = email.message_from_bytes(raw_bytes)
             msg_ts = _msg_timestamp(msg)
-            if after_ts and msg_ts and msg_ts < (after_ts - 90.0):
+            # 若已传入启动前 UID 快照，则所有新增 UID 均视为任务启动后新邮件，避免邮局与本机时差导致误过滤
+            if existing_uids is None and after_ts and msg_ts and msg_ts < (after_ts - 90.0):
                 continue
 
             if has_plus_alias and not _recipient_matches(msg, target_email):
@@ -490,12 +501,16 @@ async def poll_verification_code(
     poll_interval: float = 3.0,
     sender_keywords: tuple[str, ...] = DEFAULT_SENDER_KEYWORDS,
     stop_event: Optional[asyncio.Event] = None,
+    on_progress: Optional[Any] = None,
 ) -> Optional[dict[str, Any]]:
     """异步轮询邮箱直至提取到目标验证码或超时/停止."""
-    deadline = time.monotonic() + max(5.0, float(timeout_sec))
+    start_t = time.monotonic()
+    deadline = start_t + max(5.0, float(timeout_sec))
+    last_report = 0.0
     while time.monotonic() < deadline:
         if stop_event is not None and stop_event.is_set():
             return None
+        stats: dict[str, Any] = {}
         try:
             hit = await asyncio.to_thread(
                 _scan_once_for_otp,
@@ -504,9 +519,19 @@ async def poll_verification_code(
                 after_ts=after_ts,
                 existing_uids=existing_uids,
                 sender_keywords=sender_keywords,
+                progress_out=stats,
             )
             if hit:
                 return hit
+            now_t = time.monotonic()
+            if on_progress is not None and (now_t - last_report >= 9.0 or last_report == 0.0):
+                last_report = now_t
+                stats["elapsed_sec"] = int(now_t - start_t)
+                stats["timeout_sec"] = int(timeout_sec)
+                try:
+                    on_progress(stats)
+                except Exception:
+                    pass
         except Exception as exc:
             log.warning("poll_verification_code 轮询异常: %s", exc)
 

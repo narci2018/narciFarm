@@ -176,6 +176,10 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
 
     # 1) 邮箱验证码输入页
     otp_cues = (
+        "查看你的邮箱",
+        "check your email",
+        "重新发送验证码",
+        "的验证码",
         "输入验证码",
         "位验证码",
         "6 位代码",
@@ -938,6 +942,20 @@ class RegManager:
                         detail=f"等待邮箱 {row['email']} 接收 TikTok 验证码（最多 120s）",
                     )
                     baseline = self._mail_baselines.get(task_id)
+                    last_inbox_cnt: dict[str, int] = {"n": len(baseline or ())}
+
+                    def _on_otp_progress(st: dict[str, Any]) -> None:
+                        last_inbox_cnt["n"] = int(st.get("inbox_count") or 0)
+                        db.update_reg_task(
+                            task_id,
+                            status="waiting_otp",
+                            step="waiting_otp",
+                            detail=(
+                                f"正在轮询 {row['email']} ({st.get('elapsed_sec', 0)}/{st.get('timeout_sec', 120)}s)："
+                                f"收件箱共 {last_inbox_cnt['n']} 封，新增 {st.get('new_count', 0)} 封"
+                            ),
+                        )
+
                     hit = await mail_client.poll_verification_code(
                         mail_cfg,
                         target_email=row["email"],
@@ -946,6 +964,7 @@ class RegManager:
                         timeout_sec=120.0,
                         poll_interval=3.0,
                         stop_event=stop_ev,
+                        on_progress=_on_otp_progress,
                     )
                     if stop_ev.is_set():
                         return
@@ -953,7 +972,11 @@ class RegManager:
                         await self._pause_for_manual(
                             task_id,
                             serial,
-                            f"120 秒内未收到 {row['email']} 的验证码邮件，请检查邮箱或手动填入后点击继续",
+                            (
+                                f"120 秒内未在 {row['email']} 收到 TikTok 验证码邮件"
+                                f"（收件箱仍为 {last_inbox_cnt['n']} 封，邮局暂未收到新邮件）。"
+                                f"请检查邮局是否延迟/退信（该邮箱当前无垃圾箱目录），或手动填入验证码后点击继续"
+                            ),
                             step="otp_timeout",
                         )
                         return
