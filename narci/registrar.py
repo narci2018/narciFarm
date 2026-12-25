@@ -179,11 +179,15 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
         "输入验证码",
         "位验证码",
         "6 位代码",
+        "6位数验证码",
+        "6位验证码",
         "enter 6-digit code",
         "enter code",
         "resend code",
         "重新发送",
         "已将验证码发送",
+        "验证码已发送",
+        "输入发送至",
         "code was sent",
     )
     if any(c in blob for c in otp_cues):
@@ -216,8 +220,23 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     if any(c in blob for c in interest_cues):
         return {"stage": "interests_skip"}
 
-    # 4) 注册/登录方式选择页（「使用手机或邮箱 / Use phone or email」——必须在 email_entry 前匹配）
+    # 4) 欢迎回来 / 添加账号 / 登录底栏弹窗（「欢迎回来」+「还没有账号？注册」）
+    login_sheet_cues = (
+        "欢迎回来",
+        "welcome back",
+        "添加其它账号",
+        "添加其他账号",
+        "add another account",
+        "还没有账号",
+        "don't have an account",
+    )
+    if any(c in blob for c in login_sheet_cues) and ("注册 tiktok" not in blob and "sign up for tiktok" not in blob):
+        return {"stage": "login_sheet"}
+
+    # 5) 注册/登录方式选择页（「注册 TikTok / 使用电子邮箱 / 使用手机或邮箱」）
     method_cues = (
+        "使用电子邮箱",
+        "use email",
         "使用手机或邮箱",
         "使用手机号或邮箱",
         "use phone or email",
@@ -228,7 +247,7 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     if any(c in blob for c in method_cues):
         return {"stage": "method_chooser"}
 
-    # 5) 生日选择页
+    # 6) 生日选择页
     dob_cues = (
         "你的生日是什么时候",
         "你的生日",
@@ -239,8 +258,10 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     if any(c in blob for c in dob_cues):
         return {"stage": "dob_picker"}
 
-    # 6) 手机号/邮箱输入页（需切换至「电子邮箱 / Email」Tab）
+    # 7) 邮箱输入页（「输入电子邮件地址」或带手机/邮箱切换 Tab）
     email_page_cues = (
+        "输入电子邮件地址",
+        "电子邮件地址",
         "输入电子邮箱",
         "电子邮箱地址",
         "输入手机号",
@@ -761,36 +782,77 @@ class RegManager:
                     tapped = await _tap_first_matching(
                         serial,
                         nodes,
-                        ["text=注册", "text=Sign up", "text~=Sign up", "text=登录", "text=Log in", f"id={TIKTOK_ANDROID_PKG}:id/j22"],
+                        [
+                            "text=注册",
+                            "text=Sign up",
+                            "text~=Sign up",
+                            f"id={TIKTOK_ANDROID_PKG}:id/ch6",
+                            f"id={TIKTOK_ANDROID_PKG}:id/j22",
+                            "text=登录",
+                            "text=Log in",
+                        ],
                         size,
                     )
                     if not tapped:
-                        await human_input.human_tap_pct(serial, 0.50, 0.57, size)
+                        await human_input.human_tap_pct(serial, 0.50, 0.53, size)
+                    await human_input.human_sleep(1.5, stop_event=stop_ev)
+                    continue
+
+                if stage == "login_sheet":
+                    unknown_streak = 0
+                    db.update_reg_task(task_id, step="open_signup_sheet", detail="在欢迎页点击底部「还没有账号？注册」")
+                    await _tap_or_fallback(
+                        serial,
+                        nodes,
+                        [
+                            f"id={TIKTOK_ANDROID_PKG}:id/mlh",
+                            "text=还没有账号？注册",
+                            "text~=还没有账号",
+                            "text~=Sign up",
+                            "desc~=Sign up",
+                        ],
+                        size,
+                        android_pct=(0.50, 0.96),
+                        ios_pct=(0.50, 0.93),
+                    )
                     await human_input.human_sleep(1.5, stop_event=stop_ev)
                     continue
 
                 if stage == "method_chooser":
                     unknown_streak = 0
-                    db.update_reg_task(task_id, step="choose_email_method", detail="选择使用手机或邮箱注册")
-                    # 如果当前面板处于「登录 TikTok」且下方有「还没有账号？注册」，优先点「注册」切换
-                    swapped = await _tap_first_matching(
-                        serial,
-                        nodes,
-                        ["text=注册", "text=Sign up"],
-                        size,
-                    )
-                    if swapped:
-                        await human_input.human_sleep(1.0, stop_event=stop_ev)
+                    db.update_reg_task(task_id, step="choose_email_method", detail="选择使用电子邮箱注册")
+                    # 若当前面板标题为「登录 TikTok」且有底部「注册」链接，优先切到注册面板
+                    blob_low = "\n".join(_node_text(n).lower() for n in nodes)
+                    if ("log in to tiktok" in blob_low or "登录 tiktok" in blob_low) and (
+                        "还没有账号" in blob_low or "don't have an account" in blob_low
+                    ):
+                        await _tap_first_matching(
+                            serial,
+                            nodes,
+                            [f"id={TIKTOK_ANDROID_PKG}:id/mlh", "text~=还没有账号", "text=注册", "text=Sign up"],
+                            size,
+                        )
+                        await human_input.human_sleep(1.2, stop_event=stop_ev)
                         nodes = await _dump_nodes(serial)
                         if match_keywords_in_nodes(nodes, CAPTCHA_KEYWORDS):
                             continue
                     await _tap_or_fallback(
                         serial,
                         nodes,
-                        ["text=使用手机或邮箱", "text=使用手机号或邮箱", "text=Use phone or email", "text~=phone or email"],
+                        [
+                            "desc=使用电子邮箱",
+                            "text=使用电子邮箱",
+                            "text~=使用电子邮箱",
+                            "desc~=Use email",
+                            "text~=Use email",
+                            "text=使用手机或邮箱",
+                            "text=使用手机号或邮箱",
+                            "text=Use phone or email",
+                            "text~=phone or email",
+                        ],
                         size,
-                        android_pct=(0.50, 0.34),
-                        ios_pct=(0.50, 0.34),
+                        android_pct=(0.50, 0.54),
+                        ios_pct=(0.50, 0.54),
                     )
                     await human_input.human_sleep(1.5, stop_event=stop_ev)
                     continue
@@ -804,18 +866,22 @@ class RegManager:
 
                 if stage == "email_entry":
                     unknown_streak = 0
-                    db.update_reg_task(task_id, step="email_entry", detail=f"切换到邮箱标签并填写 {row['email']}")
-                    # 先点击「电子邮箱 / Email」Tab
-                    await _tap_first_matching(
-                        serial,
-                        nodes,
-                        ["text=电子邮箱", "text=邮箱", "text=Email"],
-                        size,
-                    )
-                    await human_input.human_sleep(0.8, stop_event=stop_ev)
-                    nodes = await _dump_nodes(serial)
-                    if match_keywords_in_nodes(nodes, CAPTCHA_KEYWORDS):
-                        continue
+                    db.update_reg_task(task_id, step="email_entry", detail=f"填写注册邮箱 {row['email']}")
+                    # 若当前页面存在「手机 / 电子邮箱」双 Tab，才先点选「电子邮箱 / Email」Tab
+                    blob_low = "\n".join(_node_text(n).lower() for n in nodes)
+                    if ("手机" in blob_low or "phone" in blob_low) and (
+                        "电子邮箱" in blob_low or "邮箱" in blob_low or "email" in blob_low
+                    ):
+                        await _tap_first_matching(
+                            serial,
+                            nodes,
+                            ["text=电子邮箱", "text=邮箱", "text=Email"],
+                            size,
+                        )
+                        await human_input.human_sleep(0.8, stop_event=stop_ev)
+                        nodes = await _dump_nodes(serial)
+                        if match_keywords_in_nodes(nodes, CAPTCHA_KEYWORDS):
+                            continue
 
                     if not email_submitted:
                         await _type_into_input(
@@ -823,6 +889,7 @@ class RegManager:
                             nodes,
                             [
                                 "class=android.widget.EditText",
+                                "text~=电子邮件",
                                 "text~=电子邮箱",
                                 "text~=邮箱",
                                 "text~=Email",
@@ -830,7 +897,7 @@ class RegManager:
                             ],
                             row["email"],
                             size,
-                            fallback_pct=(0.45, 0.34),
+                            fallback_pct=(0.50, 0.25),
                             stop_event=stop_ev,
                         )
                         email_submitted = True
@@ -842,10 +909,18 @@ class RegManager:
                     await _tap_or_fallback(
                         serial,
                         nodes,
-                        ["text=下一步", "text=Next", "text=发送验证码", "text=Send code", "text=继续", "text=Continue"],
+                        [
+                            f"id={TIKTOK_ANDROID_PKG}:id/eug",
+                            "text=继续",
+                            "text=Continue",
+                            "text=下一步",
+                            "text=Next",
+                            "text=发送验证码",
+                            "text=Send code",
+                        ],
                         size,
-                        android_pct=(0.50, 0.45),
-                        ios_pct=(0.50, 0.45),
+                        android_pct=(0.50, 0.92),
+                        ios_pct=(0.50, 0.50),
                     )
                     await human_input.human_sleep(2.2, stop_event=stop_ev)
                     continue
@@ -949,9 +1024,9 @@ class RegManager:
                     await _tap_or_fallback(
                         serial,
                         nodes,
-                        ["text=下一步", "text=Next", "text=确认", "text=Confirm"],
+                        ["text=继续", "text=Continue", "text=下一步", "text=Next", "text=确认", "text=Confirm"],
                         size,
-                        android_pct=(0.50, 0.48),
+                        android_pct=(0.50, 0.92),
                         ios_pct=(0.50, 0.48),
                     )
                     await human_input.human_sleep(2.0, stop_event=stop_ev)
@@ -986,9 +1061,9 @@ class RegManager:
                     await _tap_or_fallback(
                         serial,
                         nodes,
-                        ["text=确认", "text=Confirm", "text=注册", "text=Sign up", "text=跳过", "text=Skip"],
+                        ["text=继续", "text=Continue", "text=确认", "text=Confirm", "text=注册", "text=Sign up", "text=跳过", "text=Skip"],
                         size,
-                        android_pct=(0.50, 0.48),
+                        android_pct=(0.50, 0.92),
                         ios_pct=(0.50, 0.48),
                     )
                     await human_input.human_sleep(2.2, stop_event=stop_ev)

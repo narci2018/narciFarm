@@ -213,8 +213,11 @@ def test_registrar_generators_and_screen_detection():
     assert alias == "tshkj+dev01@example.com"
 
     assert registrar.detect_screen_stage([{"text": "登录现有账号"}])["stage"] == "login_landing"
+    assert registrar.detect_screen_stage([{"text": "欢迎回来"}, {"text": "还没有账号？注册"}])["stage"] == "login_sheet"
+    assert registrar.detect_screen_stage([{"text": "注册 TikTok"}, {"text": "使用电子邮箱"}])["stage"] == "method_chooser"
     assert registrar.detect_screen_stage([{"text": "使用手机或邮箱"}])["stage"] == "method_chooser"
     assert registrar.detect_screen_stage([{"text": "你的生日是什么时候"}])["stage"] == "dob_picker"
+    assert registrar.detect_screen_stage([{"text": "输入电子邮件地址"}, {"text": "继续"}])["stage"] == "email_entry"
     assert registrar.detect_screen_stage([{"text": "手机"}, {"text": "电子邮箱"}])["stage"] == "email_entry"
     assert registrar.detect_screen_stage([{"text": "拖动滑块完成拼图"}])["stage"] == "captcha"
     assert registrar.detect_screen_stage([{"text": "Verify to continue"}])["stage"] == "captcha"
@@ -228,15 +231,13 @@ def test_registrar_generators_and_screen_detection():
 def test_registration_pauses_on_captcha_and_resumes_only_after_clear(isolated_db, monkeypatch):
     mc = db.create_mail_config("pool1@example.com", "pw1", imap_host="mail.example.com", security="plain")
 
-    # 屏幕序列：前两阶段正常推进，到 captcha 阶段后必须立即停住，不能产生点击
+    # 屏幕序列（按实机 TikTok 序列）：个人主页 -> 欢迎回来底栏(还没有账号？注册) -> 注册 TikTok(使用电子邮箱) -> 输入电子邮件地址 -> CAPTCHA
     screens = [
-        [{"text": "登录现有账号", "center": (540, 800)}, {"text": "登录", "id": "com.zhiliaoapp.musically:id/j22", "center": (540, 1000)}],
-        [{"text": "使用手机或邮箱", "center": (540, 700)}],
-        [{"text": "你的生日是什么时候", "center": (540, 400)}, {"text": "下一步", "center": (540, 1200)}],
-        [{"text": "你的生日是什么时候", "center": (540, 400)}, {"text": "下一步", "center": (540, 1200)}],
-        [{"text": "手机", "center": (300, 300)}, {"text": "电子邮箱", "center": (750, 300)}, {"class": "android.widget.EditText", "center": (500, 600)}, {"text": "下一步", "center": (540, 900)}],
-        [{"text": "电子邮箱", "center": (750, 300)}, {"class": "android.widget.EditText", "center": (500, 600)}, {"text": "下一步", "center": (540, 900)}],
-        [{"text": "电子邮箱", "center": (750, 300)}, {"class": "android.widget.EditText", "center": (500, 600)}, {"text": "下一步", "center": (540, 900)}],
+        [{"text": "登录现有账号", "center": (540, 800)}, {"text": "登录", "id": "com.zhiliaoapp.musically:id/ch6", "center": (540, 1098)}],
+        [{"text": "欢迎回来", "center": (540, 1132)}, {"text": "添加其它账号", "center": (540, 1566)}, {"text": "还没有账号？注册", "id": "com.zhiliaoapp.musically:id/mlh", "center": (540, 2015)}],
+        [{"text": "注册 TikTok", "center": (540, 438)}, {"desc": "使用电子邮箱", "id": "com.zhiliaoapp.musically:id/eb0", "center": (540, 1132)}, {"text": "已有账号？登录", "center": (540, 2015)}],
+        [{"text": "输入电子邮件地址", "center": (540, 345)}, {"class": "android.widget.EditText", "text": "电子邮件地址", "center": (540, 521)}, {"text": "继续", "id": "com.zhiliaoapp.musically:id/eug", "center": (540, 1939)}],
+        [{"text": "输入电子邮件地址", "center": (540, 345)}, {"class": "android.widget.EditText", "text": "pool1@example.com", "center": (540, 521)}, {"text": "继续", "id": "com.zhiliaoapp.musically:id/eug", "center": (540, 1939)}],
         # 触发 CAPTCHA！
         [{"text": "拖动滑块完成安全验证", "center": (540, 900)}],
     ]
