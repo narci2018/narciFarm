@@ -1,0 +1,1052 @@
+"""TikTok 自动化邮箱注册与 Human-in-the-loop 人机验证接管引擎.
+
+严格遵循人机协同规则：
+1. 自动化页面导航、生日设置、邮箱填写、IMAP 自动取码与回填、随机强密码及用户名设置。
+2. 一旦检测到滑块、拼图、图形验证或风控拦截关键词，立即暂停自动化，
+   绝不尝试识别、计算、拖动或绕过 CAPTCHA；保存截屏并通知用户通过投屏窗口手动完成。
+3. 用户完成人工验证并触发继续后，先检查屏幕状态是否确已跳转，再恢复后续步骤；
+   若仍停留在验证或验证已过期/失败，直接通知用户，不做无效重试循环。
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import random
+import re
+import secrets
+import string
+import time
+from typing import Any, Optional
+
+from . import adb, db, human_input, mail_client, risk_control, warmup
+from .config import CAPTURES_DIR
+from .events import bus
+from .ios_bridge import ios_hub
+
+log = logging.getLogger("narci.registrar")
+os.makedirs(CAPTURES_DIR, exist_ok=True)
+
+TIKTOK_ANDROID_PKG = "com.zhiliaoapp.musically"
+TIKTOK_IOS_BUNDLE = "com.zhiliaoapp.musically"
+
+CAPTCHA_KEYWORDS: tuple[str, ...] = (
+    "安全验证",
+    "拖动滑块",
+    "向右拖动",
+    "滑动拼图",
+    "请完成验证",
+    "验证以继续",
+    "验证后继续",
+    "验证您的身份",
+    "选择两个相同",
+    "选择两张",
+    "点击相同",
+    "图形验证",
+    "人机验证",
+    "滑块验证",
+    "拼图验证",
+    "verify to continue",
+    "drag the slider",
+    "complete the puzzle",
+    "select two objects",
+    "security verification",
+    "slide to verify",
+    "press & hold",
+    "captcha",
+    "suspicious activity",
+)
+
+EXPIRED_OR_BLOCKED_KEYWORDS: tuple[str, ...] = (
+    "访问过于频繁",
+    "操作过于频繁",
+    "操作太频繁",
+    "尝试次数过多",
+    "验证已过期",
+    "验证码已过期",
+    "maximum number of attempts",
+    "too many attempts",
+    "verification expired",
+    "code expired",
+)
+
+SAFE_POPUP_DISMISS: tuple[str, ...] = (
+    "同意并继续",
+    "Agree and continue",
+    "全部接受",
+    "Accept all",
+    "允许",
+    "Allow",
+    "仅在使用中允许",
+    "While using the app",
+    "始终允许",
+    "暂不更新",
+    "Not now",
+    "知道了",
+    "Got it",
+)
+
+
+def generate_strong_password(length: int = 14) -> str:
+    """生成符合 TikTok 要求的随机强密码（包含大小写字母、数字与特殊字符）."""
+    target_len = max(12, min(20, int(length or 14)))
+    upper = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+    lower = "abcdefghijkmnpqrstuvwxyz"
+    digits = "23456789"
+    special = "!@#$%&*"
+    all_chars = upper + lower + digits + special
+
+    chars = [
+        secrets.choice(upper),
+        secrets.choice(lower),
+        secrets.choice(digits),
+        secrets.choice(special),
+    ]
+    chars.extend(secrets.choice(all_chars) for _ in range(target_len - len(chars)))
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
+def generate_adult_dob(min_year: int = 1992, max_year: int = 2001) -> str:
+    """生成成年人出生日期 YYYY-MM-DD."""
+    year = random.randint(min_year, max_year)
+    month = random.randint(1, 12)
+    day = random.randint(1, 28)
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def generate_username(prefix: str = "tk") -> str:
+    """生成规范的 TikTok 用户名."""
+    clean = re.sub(r"[^a-zA-Z0-9_]", "", (prefix or "tk").lower())[:8] or "tk"
+    if not clean[0].isalpha():
+        clean = "u" + clean
+    suffix = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(6))
+    return f"{clean}_{suffix}"
+
+
+def derive_plus_alias(email_addr: str, tag: str = "") -> str:
+    """为单邮箱生成 +别名地址（如 user+reg01@domain.com），用于同一收件箱分流."""
+    addr = (email_addr or "").strip()
+    if "@" not in addr:
+        return addr
+    local, domain = addr.split("@", 1)
+    base_local = local.split("+", 1)[0]
+    alias = re.sub(r"[^a-zA-Z0-9._-]", "", tag) or "".join(
+        secrets.choice(string.ascii_lowercase + string.digits) for _ in range(5)
+    )
+    return f"{base_local}+{alias}@{domain}"
+
+
+def _node_text(node: dict[str, Any]) -> str:
+    return f"{node.get('text') or ''} {node.get('desc') or node.get('content_desc') or ''}".strip()
+
+
+def match_keywords_in_nodes(
+    nodes: list[dict[str, Any]],
+    keywords: tuple[str, ...],
+) -> Optional[dict[str, str]]:
+    """检查控件树节点中是否命中任意关键词（纯只读检测，绝不触发点击）."""
+    for n in nodes or []:
+        combined = _node_text(n)
+        if not combined:
+            continue
+        low = combined.lower()
+        for kw in keywords:
+            if kw.lower() in low:
+                return {"keyword": kw, "text": combined[:100]}
+    return None
+
+
+def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
+    """根据当前控件树识别 TikTok 所处的注册阶段（含风控优先判断）."""
+    if not nodes:
+        return {"stage": "unknown", "reason": "empty_hierarchy"}
+
+    captcha_hit = match_keywords_in_nodes(nodes, CAPTCHA_KEYWORDS)
+    if captcha_hit:
+        return {"stage": "captcha", **captcha_hit}
+
+    expired_hit = match_keywords_in_nodes(nodes, EXPIRED_OR_BLOCKED_KEYWORDS)
+    if expired_hit:
+        return {"stage": "blocked_or_expired", **expired_hit}
+
+    texts = [_node_text(n).lower() for n in nodes if _node_text(n)]
+    blob = "\n".join(texts)
+
+    # 1) 邮箱验证码输入页
+    otp_cues = (
+        "输入验证码",
+        "位验证码",
+        "6 位代码",
+        "enter 6-digit code",
+        "enter code",
+        "resend code",
+        "重新发送",
+        "已将验证码发送",
+        "code was sent",
+    )
+    if any(c in blob for c in otp_cues):
+        return {"stage": "otp_entry"}
+
+    # 2) 设置密码页
+    pwd_cues = (
+        "创建密码",
+        "设置密码",
+        "create password",
+        "8 至 20 个字符",
+        "8 to 20 characters",
+    )
+    if any(c in blob for c in pwd_cues):
+        return {"stage": "password_entry"}
+
+    # 3) 创建昵称 / 用户名 / 兴趣选择页
+    uname_cues = (
+        "创建用户名",
+        "设置用户名",
+        "创建昵称",
+        "create username",
+        "add your name",
+        "what's your nickname",
+    )
+    if any(c in blob for c in uname_cues):
+        return {"stage": "username_entry"}
+
+    interest_cues = ("选择你的兴趣", "选择你感兴趣的内容", "choose your interests")
+    if any(c in blob for c in interest_cues):
+        return {"stage": "interests_skip"}
+
+    # 4) 注册/登录方式选择页（「使用手机或邮箱 / Use phone or email」——必须在 email_entry 前匹配）
+    method_cues = (
+        "使用手机或邮箱",
+        "使用手机号或邮箱",
+        "use phone or email",
+        "注册 tiktok",
+        "sign up for tiktok",
+        "log in to tiktok",
+    )
+    if any(c in blob for c in method_cues):
+        return {"stage": "method_chooser"}
+
+    # 5) 生日选择页
+    dob_cues = (
+        "你的生日是什么时候",
+        "你的生日",
+        "出生日期",
+        "when's your birthday",
+        "what's your birthday",
+    )
+    if any(c in blob for c in dob_cues):
+        return {"stage": "dob_picker"}
+
+    # 6) 手机号/邮箱输入页（需切换至「电子邮箱 / Email」Tab）
+    email_page_cues = (
+        "输入电子邮箱",
+        "电子邮箱地址",
+        "输入手机号",
+        "email address",
+        "phone number",
+        "发送验证码",
+        "send code",
+    )
+    has_tab_pair = (
+        ("电子邮箱" in blob or "邮箱" in blob or "email" in blob)
+        and ("手机" in blob or "phone" in blob)
+    )
+    if any(c in blob for c in email_page_cues) or has_tab_pair:
+        return {"stage": "email_entry"}
+
+    # 7) 个人主页未登录态（「登录现有账号」/ 红色「登录」按钮）
+    if ("登录现有账号" in blob) or ("log in or sign up" in blob):
+        return {"stage": "login_landing"}
+
+    # 8) 已登录主页态特征
+    logged_cues = ("编辑资料", "edit profile", "粉丝", "followers", "获赞", "likes")
+    if any(c in blob for c in logged_cues) and "登录" not in blob:
+        return {"stage": "logged_in"}
+
+    # 9) 底部导航存在（可先点右下角「主页 / Profile」）
+    if any(c in blob for c in ("主页", "profile", "首页", "home", "收件箱", "inbox")):
+        return {"stage": "main_shell"}
+
+    return {"stage": "unknown"}
+
+
+async def _dump_nodes(serial: str) -> list[dict[str, Any]]:
+    try:
+        return await adb.dump_hierarchy(serial, timeout=12)
+    except Exception:
+        return []
+
+
+async def _capture_screen(serial: str, task_id: int, tag: str) -> str:
+    try:
+        raw = await adb.screenshot_bytes(serial, timeout=15)
+        if raw:
+            fname = f"reg_{task_id}_{tag}_{int(time.time())}.png"
+            path = os.path.join(CAPTURES_DIR, fname)
+            with open(path, "wb") as f:
+                f.write(raw)
+            return f"/captures/{fname}"
+    except Exception as exc:
+        log.debug("截屏保存失败 %s: %s", serial, exc)
+    return ""
+
+
+def _parse_selector(sel: Any) -> dict[str, Any]:
+    if isinstance(sel, dict):
+        return sel
+    raw = str(sel or "").strip()
+    if "~=" in raw:
+        kind, val = raw.split("~=", 1)
+        return {"kind": kind.strip(), "value": val.strip(), "contains": True}
+    if "=" in raw:
+        kind, val = raw.split("=", 1)
+        return {"kind": kind.strip(), "value": val.strip(), "contains": False}
+    return {"kind": "text", "value": raw, "contains": False}
+
+
+async def _tap_first_matching(
+    serial: str,
+    nodes: list[dict[str, Any]],
+    selectors: list[Any],
+    size: tuple[int, int],
+) -> bool:
+    if not nodes:
+        return False
+    parsed = [_parse_selector(s) for s in selectors]
+    return await warmup.locate_and_tap(
+        serial,
+        {"selectors": parsed},
+        size,
+        nodes_cache=nodes,
+    )
+
+
+async def _tap_or_fallback(
+    serial: str,
+    nodes: list[dict[str, Any]],
+    selectors: list[str],
+    size: tuple[int, int],
+    *,
+    android_pct: Optional[tuple[float, float]] = None,
+    ios_pct: Optional[tuple[float, float]] = None,
+) -> bool:
+    if await _tap_first_matching(serial, nodes, selectors, size):
+        return True
+    pct = ios_pct if ios_hub.is_ios(serial) else android_pct
+    if pct:
+        await human_input.human_tap_pct(serial, float(pct[0]), float(pct[1]), size)
+        return True
+    return False
+
+
+async def _type_into_input(
+    serial: str,
+    nodes: list[dict[str, Any]],
+    selectors: list[Any],
+    text: str,
+    size: tuple[int, int],
+    *,
+    fallback_pct: tuple[float, float] = (0.45, 0.36),
+    stop_event: Optional[asyncio.Event] = None,
+) -> bool:
+    tapped = await _tap_or_fallback(
+        serial,
+        nodes,
+        selectors,
+        size,
+        android_pct=fallback_pct,
+        ios_pct=fallback_pct,
+    )
+    if not tapped:
+        return False
+    await human_input.human_sleep(0.45, stop_event=stop_event)
+    await adb.input_text_unicode(serial, text)
+    await human_input.human_sleep(0.4, stop_event=stop_event)
+    return True
+
+
+async def _dismiss_safe_popups(serial: str, nodes: list[dict[str, Any]], size: tuple[int, int]) -> Optional[str]:
+    for kw in SAFE_POPUP_DISMISS:
+        for n in nodes or []:
+            if not n.get("center"):
+                continue
+            txt = str(n.get("text") or "").strip()
+            desc = str(n.get("desc") or n.get("content_desc") or "").strip()
+            if txt == kw or desc == kw:
+                cx, cy = n["center"]
+                rect = adb._bounds_rect(n.get("bounds", ""))
+                await human_input.human_tap(serial, cx, cy, size, bounds=rect)
+                return kw
+    return None
+
+
+class RegManager:
+    """TikTok 账号自动注册任务调度与 Human-in-the-loop 状态机."""
+
+    def __init__(self) -> None:
+        self._tasks: dict[int, asyncio.Task] = {}
+        self._stop_events: dict[int, asyncio.Event] = {}
+        self._mail_baselines: dict[int, set[str]] = {}
+        self._lock = asyncio.Lock()
+
+    def is_task_running(self, task_id: int) -> bool:
+        t = self._tasks.get(int(task_id))
+        return t is not None and not t.done()
+
+    def active_serials(self) -> set[str]:
+        active: set[str] = set()
+        for tid, task in list(self._tasks.items()):
+            if task and not task.done():
+                row = db.get_reg_task(tid)
+                if row:
+                    active.add(row["serial"])
+        return active
+
+    def is_device_busy(self, serial: str) -> bool:
+        return serial in self.active_serials()
+
+    async def stop_task(self, task_id: int, status: str = "stopped", detail: str = "任务已手动停止") -> Optional[dict]:
+        tid = int(task_id)
+        ev = self._stop_events.get(tid)
+        if ev is not None:
+            ev.set()
+        t = self._tasks.get(tid)
+        if t and not t.done():
+            t.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(t, timeout=3.0)
+        row = db.get_reg_task(tid)
+        if row and row.get("status") not in ("success", "failed"):
+            return db.update_reg_task(tid, status=status, detail=detail, finished_at=time.time())
+        return row
+
+    async def stop_all(self) -> None:
+        for tid in list(self._tasks.keys()):
+            await self.stop_task(tid, status="stopped", detail="服务关闭，任务终止")
+
+    async def start_registration(
+        self,
+        serials: list[str],
+        *,
+        platform: str = "tiktok",
+        mail_config_id: Optional[int] = None,
+        mode: str = "single",
+        custom_password: str = "",
+        custom_username: str = "",
+        birthday: str = "",
+    ) -> dict[str, Any]:
+        """为选定设备批量启动 TikTok 邮箱自动注册任务."""
+        if not serials:
+            return {"started": [], "skipped": [], "reason": "未选择目标设备"}
+
+        online = {d["serial"] for d in await adb.list_devices() if d.get("state") == "device"}
+        busy = self.active_serials()
+        started: list[dict] = []
+        skipped: list[dict] = []
+
+        clean_mode = (mode or "single").strip().lower()
+        if clean_mode not in ("single", "pool", "plus_alias"):
+            clean_mode = "single"
+
+        used_mail_ids: set[int] = set()
+        for serial in serials:
+            if serial not in online:
+                skipped.append({"serial": serial, "reason": "offline"})
+                continue
+            if serial in busy:
+                skipped.append({"serial": serial, "reason": "already_registering"})
+                continue
+
+            # 解析本次任务使用的邮箱配置
+            mail_cfg: Optional[dict] = None
+            if clean_mode == "pool" and mail_config_id is None:
+                candidates = [
+                    m for m in db.list_mail_configs(status="available")
+                    if int(m["id"]) not in used_mail_ids
+                ]
+                if candidates:
+                    candidates.sort(key=lambda m: (int(m.get("used_count") or 0), int(m["id"])))
+                    mail_cfg = candidates[0]
+                    used_mail_ids.add(int(mail_cfg["id"]))
+            else:
+                mail_cfg = db.pick_mail_config(mail_config_id)
+
+            if not mail_cfg:
+                skipped.append({"serial": serial, "reason": "no_available_mailbox"})
+                continue
+
+            reg_email = mail_cfg["email"]
+            if clean_mode == "plus_alias":
+                reg_email = derive_plus_alias(reg_email)
+
+            pwd = (custom_password or "").strip() or generate_strong_password()
+            dob = (birthday or "").strip() or generate_adult_dob()
+            uname = (custom_username or "").strip() or generate_username(reg_email.split("@", 1)[0])
+
+            task_row = db.create_reg_task(
+                serial=serial,
+                email=reg_email,
+                platform=platform,
+                mail_config_id=int(mail_cfg["id"]),
+                password=pwd,
+                username=uname,
+                birthday=dob,
+                mode=clean_mode,
+                status="running",
+                step="init",
+                detail="初始化注册任务与邮箱快照",
+            )
+            self._spawn_worker(int(task_row["id"]), resume_mode=False)
+            started.append(task_row)
+            busy.add(serial)
+
+        return {"started": started, "skipped": skipped}
+
+    def _spawn_worker(self, task_id: int, resume_mode: bool = False) -> None:
+        ev = asyncio.Event()
+        self._stop_events[task_id] = ev
+        t = asyncio.create_task(self._run_worker(task_id, ev, resume_mode=resume_mode))
+        self._tasks[task_id] = t
+
+    async def resume_after_captcha(self, task_id: int) -> dict[str, Any]:
+        """人工完成 CAPTCHA/滑块验证后校验页面状态并继续剩余自动化流程."""
+        tid = int(task_id)
+        row = db.get_reg_task(tid)
+        if not row:
+            raise ValueError(f"注册任务不存在: id={tid}")
+        if self.is_task_running(tid):
+            raise ValueError("该注册任务已在运行中")
+        if row.get("status") not in ("paused_captcha", "paused_manual"):
+            raise ValueError(f"当前状态 ({row.get('status')}) 不需要人工接管恢复")
+
+        serial = row["serial"]
+        nodes = await _dump_nodes(serial)
+        stage_info = detect_screen_stage(nodes)
+        stage = stage_info.get("stage", "unknown")
+
+        if stage == "captcha":
+            shot = await _capture_screen(serial, tid, "still_captcha")
+            updated = db.update_reg_task(
+                tid,
+                status="paused_captcha",
+                step="captcha",
+                detail=f"页面仍停留在人机验证（{stage_info.get('keyword', '验证')}），请先在投屏中完成验证并确认页面已跳转后再点继续",
+                screenshot_path=shot or row.get("screenshot_path", ""),
+            )
+            bus.warn(f"[自动注册#{tid}] {serial} 仍处于人机验证界面，未继续执行")
+            return {"ok": False, "reason": "still_captcha", "task": updated}
+
+        if stage == "blocked_or_expired":
+            shot = await _capture_screen(serial, tid, "expired")
+            updated = db.update_reg_task(
+                tid,
+                status="paused_manual",
+                step="expired",
+                detail=f"验证已过期或受限（{stage_info.get('keyword', '')}），请手动处理后重试，避免自动重复触发",
+                screenshot_path=shot or row.get("screenshot_path", ""),
+            )
+            bus.warn(f"[自动注册#{tid}] {serial} 验证失败或过期: {stage_info.get('keyword', '')}")
+            return {"ok": False, "reason": "expired_or_blocked", "task": updated}
+
+        updated = db.update_reg_task(
+            tid,
+            status="running",
+            step=f"resume_{stage}",
+            detail=f"确认人机验证已通过（当前阶段: {stage}），继续剩余自动流程",
+        )
+        bus.info(f"[自动注册#{tid}] {serial} 人工验证已通过，恢复执行 (stage={stage})")
+        self._spawn_worker(tid, resume_mode=True)
+        return {"ok": True, "stage": stage, "task": updated}
+
+    async def _pause_for_captcha(
+        self,
+        task_id: int,
+        serial: str,
+        keyword: str,
+    ) -> None:
+        shot = await _capture_screen(serial, task_id, "captcha")
+        detail = f"检测到人机验证（{keyword}），已严格暂停自动点击。请打开投屏手动过验证，完成后点击「已过验证，继续」"
+        db.update_reg_task(
+            task_id,
+            status="paused_captcha",
+            step="captcha",
+            detail=detail,
+            screenshot_path=shot,
+        )
+        bus.warn(f"[自动注册#{task_id}] {serial} 触发人机验证暂停: {keyword}")
+        with contextlib.suppress(Exception):
+            await risk_control.notify_risk_webhook(serial, f"注册人机验证暂停: {keyword}", shot)
+
+    async def _pause_for_manual(
+        self,
+        task_id: int,
+        serial: str,
+        reason: str,
+        step: str = "manual",
+    ) -> None:
+        shot = await _capture_screen(serial, task_id, step)
+        db.update_reg_task(
+            task_id,
+            status="paused_manual",
+            step=step,
+            detail=reason,
+            screenshot_path=shot,
+        )
+        bus.warn(f"[自动注册#{task_id}] {serial} 转人工处理: {reason}")
+
+    async def _complete_registration(self, row: dict[str, Any]) -> dict[str, Any]:
+        tid = int(row["id"])
+        serial = row["serial"]
+        email_addr = row["email"]
+        uname = row.get("username") or email_addr.split("@", 1)[0]
+        shot = await _capture_screen(serial, tid, "done")
+
+        account = db.create_account(
+            platform="TikTok",
+            name=uname,
+            username=email_addr,
+            api_token="",
+            api_base="",
+        )
+        db.bind_account(int(account["id"]), serial)
+
+        mail_id = row.get("mail_config_id")
+        if mail_id is not None:
+            mc = db.get_mail_config(int(mail_id))
+            if mc:
+                fields: dict[str, Any] = {"used_count": int(mc.get("used_count") or 0) + 1}
+                if row.get("mode") == "pool":
+                    fields["status"] = "used"
+                db.update_mail_config(int(mail_id), **fields)
+
+        done_row = db.update_reg_task(
+            tid,
+            status="success",
+            step="completed",
+            detail=f"注册成功并已绑定到账号 #{account['id']}（可在运营矩阵查看）",
+            account_id=int(account["id"]),
+            screenshot_path=shot or row.get("screenshot_path", ""),
+            finished_at=time.time(),
+        )
+        bus.info(f"[自动注册#{tid}] {serial} 注册完成: {email_addr} (account_id={account['id']})")
+        return done_row
+
+    async def _step_dob(
+        self,
+        serial: str,
+        nodes: list[dict[str, Any]],
+        size: tuple[int, int],
+        *,
+        stop_event: Optional[asyncio.Event] = None,
+    ) -> bool:
+        """滑动调整成年出生年份并点击下一步（避免误滑进入未成年区间）."""
+        # 默认 TikTok 年份滚轮位于右侧或左侧，取下半区域中心做 4 次轻微向上滚动（年数减小到 1995-2002 左右）
+        cx = int(size[0] * 0.72)
+        y1 = int(size[1] * 0.76)
+        y2 = int(size[1] * 0.60)
+        for _ in range(4):
+            if stop_event is not None and stop_event.is_set():
+                return False
+            await adb.input_swipe(serial, cx, y1, cx, y2, duration_ms=260)
+            await human_input.human_sleep(0.35, stop_event=stop_event)
+        nodes_after = await _dump_nodes(serial)
+        if match_keywords_in_nodes(nodes_after, CAPTCHA_KEYWORDS):
+            return False
+        return await _tap_or_fallback(
+            serial,
+            nodes_after or nodes,
+            ["text=下一步", "text=Next", "text=继续", "text=Continue"],
+            size,
+            android_pct=(0.50, 0.56),
+            ios_pct=(0.50, 0.56),
+        )
+
+    async def _run_worker(
+        self,
+        task_id: int,
+        stop_ev: asyncio.Event,
+        *,
+        resume_mode: bool = False,
+    ) -> None:
+        try:
+            row = db.get_reg_task(task_id)
+            if not row:
+                return
+            serial = row["serial"]
+            mail_cfg = db.get_mail_config(int(row["mail_config_id"])) if row.get("mail_config_id") else None
+            if not mail_cfg:
+                db.update_reg_task(task_id, status="failed", step="init", detail="关联邮箱配置已删除", finished_at=time.time())
+                return
+
+            if task_id not in self._mail_baselines:
+                try:
+                    self._mail_baselines[task_id] = await mail_client.async_snapshot_uids(mail_cfg)
+                except Exception as exc:
+                    db.update_reg_task(
+                        task_id,
+                        status="failed",
+                        step="mail_check",
+                        detail=f"邮箱 IMAP 快照失败: {exc}",
+                        finished_at=time.time(),
+                    )
+                    return
+
+            await adb.ensure_awake(serial)
+            size = await adb.get_screen_size(serial)
+
+            if not resume_mode:
+                db.update_reg_task(task_id, step="launch_app", detail="正在启动 TikTok 客户端")
+                pkg = TIKTOK_IOS_BUNDLE if ios_hub.is_ios(serial) else TIKTOK_ANDROID_PKG
+                await adb.launch_app(serial, pkg)
+                await human_input.human_sleep(2.5, stop_event=stop_ev)
+
+            otp_done = bool(row.get("otp_code"))
+            email_submitted = False
+            pwd_submitted = False
+            uname_submitted = False
+            unknown_streak = 0
+
+            for _step_idx in range(28):
+                if stop_ev.is_set():
+                    return
+
+                nodes = await _dump_nodes(serial)
+                stage_info = detect_screen_stage(nodes)
+                stage = stage_info.get("stage", "unknown")
+
+                # 任何时刻命中 CAPTCHA / 安全验证：严格立即暂停，禁止任何点击
+                if stage == "captcha":
+                    await self._pause_for_captcha(task_id, serial, str(stage_info.get("keyword") or "安全验证"))
+                    return
+
+                if stage == "blocked_or_expired":
+                    await self._pause_for_manual(
+                        task_id,
+                        serial,
+                        f"页面提示验证过期或频率受限（{stage_info.get('keyword', '')}），请手动处理",
+                        step="blocked",
+                    )
+                    return
+
+                # 尝试关闭无害系统权限/协议弹窗
+                if await _dismiss_safe_popups(serial, nodes, size):
+                    await human_input.human_sleep(1.2, stop_event=stop_ev)
+                    continue
+
+                if stage == "logged_in":
+                    row = db.get_reg_task(task_id) or row
+                    await self._complete_registration(row)
+                    return
+
+                if stage == "main_shell":
+                    unknown_streak = 0
+                    db.update_reg_task(task_id, step="open_profile", detail="切换到主页标签页")
+                    await _tap_or_fallback(
+                        serial,
+                        nodes,
+                        ["text=主页", "desc=主页", "text=Profile", "desc=Profile", "text=Me"],
+                        size,
+                        android_pct=(0.90, 0.96),
+                        ios_pct=(0.90, 0.94),
+                    )
+                    await human_input.human_sleep(1.5, stop_event=stop_ev)
+                    continue
+
+                if stage == "login_landing":
+                    unknown_streak = 0
+                    db.update_reg_task(task_id, step="open_signup", detail="点击登录/注册入口")
+                    # 先找「注册 / Sign up」，若只有主按钮「登录」则先点它拉起账号面板
+                    tapped = await _tap_first_matching(
+                        serial,
+                        nodes,
+                        ["text=注册", "text=Sign up", "text~=Sign up", "text=登录", "text=Log in", f"id={TIKTOK_ANDROID_PKG}:id/j22"],
+                        size,
+                    )
+                    if not tapped:
+                        await human_input.human_tap_pct(serial, 0.50, 0.57, size)
+                    await human_input.human_sleep(1.5, stop_event=stop_ev)
+                    continue
+
+                if stage == "method_chooser":
+                    unknown_streak = 0
+                    db.update_reg_task(task_id, step="choose_email_method", detail="选择使用手机或邮箱注册")
+                    # 如果当前面板处于「登录 TikTok」且下方有「还没有账号？注册」，优先点「注册」切换
+                    swapped = await _tap_first_matching(
+                        serial,
+                        nodes,
+                        ["text=注册", "text=Sign up"],
+                        size,
+                    )
+                    if swapped:
+                        await human_input.human_sleep(1.0, stop_event=stop_ev)
+                        nodes = await _dump_nodes(serial)
+                        if match_keywords_in_nodes(nodes, CAPTCHA_KEYWORDS):
+                            continue
+                    await _tap_or_fallback(
+                        serial,
+                        nodes,
+                        ["text=使用手机或邮箱", "text=使用手机号或邮箱", "text=Use phone or email", "text~=phone or email"],
+                        size,
+                        android_pct=(0.50, 0.34),
+                        ios_pct=(0.50, 0.34),
+                    )
+                    await human_input.human_sleep(1.5, stop_event=stop_ev)
+                    continue
+
+                if stage == "dob_picker":
+                    unknown_streak = 0
+                    db.update_reg_task(task_id, step="dob_picker", detail=f"设置成年出生日期 ({row.get('birthday', '')}) 并继续")
+                    await self._step_dob(serial, nodes, size, stop_event=stop_ev)
+                    await human_input.human_sleep(1.5, stop_event=stop_ev)
+                    continue
+
+                if stage == "email_entry":
+                    unknown_streak = 0
+                    db.update_reg_task(task_id, step="email_entry", detail=f"切换到邮箱标签并填写 {row['email']}")
+                    # 先点击「电子邮箱 / Email」Tab
+                    await _tap_first_matching(
+                        serial,
+                        nodes,
+                        ["text=电子邮箱", "text=邮箱", "text=Email"],
+                        size,
+                    )
+                    await human_input.human_sleep(0.8, stop_event=stop_ev)
+                    nodes = await _dump_nodes(serial)
+                    if match_keywords_in_nodes(nodes, CAPTCHA_KEYWORDS):
+                        continue
+
+                    if not email_submitted:
+                        await _type_into_input(
+                            serial,
+                            nodes,
+                            [
+                                "class=android.widget.EditText",
+                                "text~=电子邮箱",
+                                "text~=邮箱",
+                                "text~=Email",
+                                "class=XCUIElementTypeTextField",
+                            ],
+                            row["email"],
+                            size,
+                            fallback_pct=(0.45, 0.34),
+                            stop_event=stop_ev,
+                        )
+                        email_submitted = True
+                        await human_input.human_sleep(0.6, stop_event=stop_ev)
+                        nodes = await _dump_nodes(serial)
+                        if match_keywords_in_nodes(nodes, CAPTCHA_KEYWORDS):
+                            continue
+
+                    await _tap_or_fallback(
+                        serial,
+                        nodes,
+                        ["text=下一步", "text=Next", "text=发送验证码", "text=Send code", "text=继续", "text=Continue"],
+                        size,
+                        android_pct=(0.50, 0.45),
+                        ios_pct=(0.50, 0.45),
+                    )
+                    await human_input.human_sleep(2.2, stop_event=stop_ev)
+                    continue
+
+                if stage == "otp_entry":
+                    unknown_streak = 0
+                    if otp_done:
+                        await human_input.human_sleep(1.5, stop_event=stop_ev)
+                        continue
+
+                    db.update_reg_task(
+                        task_id,
+                        status="waiting_otp",
+                        step="waiting_otp",
+                        detail=f"等待邮箱 {row['email']} 接收 TikTok 验证码（最多 120s）",
+                    )
+                    baseline = self._mail_baselines.get(task_id)
+                    hit = await mail_client.poll_verification_code(
+                        mail_cfg,
+                        target_email=row["email"],
+                        after_ts=float(row.get("started_at") or 0),
+                        existing_uids=baseline,
+                        timeout_sec=120.0,
+                        poll_interval=3.0,
+                        stop_event=stop_ev,
+                    )
+                    if stop_ev.is_set():
+                        return
+                    if not hit or not hit.get("code"):
+                        await self._pause_for_manual(
+                            task_id,
+                            serial,
+                            f"120 秒内未收到 {row['email']} 的验证码邮件，请检查邮箱或手动填入后点击继续",
+                            step="otp_timeout",
+                        )
+                        return
+
+                    code = str(hit["code"])
+                    db.update_reg_task(
+                        task_id,
+                        status="running",
+                        step="fill_otp",
+                        otp_code=code,
+                        detail=f"已提取验证码 {code}（{hit.get('protocol', 'imap')}），自动回填",
+                    )
+                    nodes = await _dump_nodes(serial)
+                    if match_keywords_in_nodes(nodes, CAPTCHA_KEYWORDS):
+                        await self._pause_for_captcha(task_id, serial, "验证码页面前触发安全验证")
+                        return
+
+                    await _type_into_input(
+                        serial,
+                        nodes,
+                        [
+                            "class=android.widget.EditText",
+                            "text~=验证码",
+                            "text~=code",
+                            "class=XCUIElementTypeTextField",
+                        ],
+                        code,
+                        size,
+                        fallback_pct=(0.45, 0.34),
+                        stop_event=stop_ev,
+                    )
+                    otp_done = True
+                    await human_input.human_sleep(1.0, stop_event=stop_ev)
+                    nodes_after = await _dump_nodes(serial)
+                    if not match_keywords_in_nodes(nodes_after, CAPTCHA_KEYWORDS):
+                        await _tap_first_matching(
+                            serial,
+                            nodes_after,
+                            ["text=下一步", "text=Next", "text=继续", "text=Continue"],
+                            size,
+                        )
+                    await human_input.human_sleep(2.0, stop_event=stop_ev)
+                    continue
+
+                if stage == "password_entry":
+                    unknown_streak = 0
+                    if not pwd_submitted:
+                        db.update_reg_task(task_id, step="password_entry", detail="自动设置高强度登录密码")
+                        await _type_into_input(
+                            serial,
+                            nodes,
+                            [
+                                "class=android.widget.EditText",
+                                "text~=密码",
+                                "text~=Password",
+                                "class=XCUIElementTypeSecureTextField",
+                            ],
+                            row["password"],
+                            size,
+                            fallback_pct=(0.45, 0.34),
+                            stop_event=stop_ev,
+                        )
+                        pwd_submitted = True
+                        await human_input.human_sleep(0.6, stop_event=stop_ev)
+                    nodes = await _dump_nodes(serial)
+                    if match_keywords_in_nodes(nodes, CAPTCHA_KEYWORDS):
+                        continue
+                    await _tap_or_fallback(
+                        serial,
+                        nodes,
+                        ["text=下一步", "text=Next", "text=确认", "text=Confirm"],
+                        size,
+                        android_pct=(0.50, 0.48),
+                        ios_pct=(0.50, 0.48),
+                    )
+                    await human_input.human_sleep(2.0, stop_event=stop_ev)
+                    continue
+
+                if stage == "username_entry":
+                    unknown_streak = 0
+                    if not uname_submitted:
+                        db.update_reg_task(task_id, step="username_entry", detail=f"设置账号名称 {row['username']}")
+                        # 若存在「跳过 / Skip」且用户名非必填，优先填写用户名；填写完点确认
+                        await _type_into_input(
+                            serial,
+                            nodes,
+                            [
+                                "class=android.widget.EditText",
+                                "text~=用户名",
+                                "text~=昵称",
+                                "text~=username",
+                                "text~=nickname",
+                                "class=XCUIElementTypeTextField",
+                            ],
+                            row["username"],
+                            size,
+                            fallback_pct=(0.45, 0.34),
+                            stop_event=stop_ev,
+                        )
+                        uname_submitted = True
+                        await human_input.human_sleep(0.6, stop_event=stop_ev)
+                    nodes = await _dump_nodes(serial)
+                    if match_keywords_in_nodes(nodes, CAPTCHA_KEYWORDS):
+                        continue
+                    await _tap_or_fallback(
+                        serial,
+                        nodes,
+                        ["text=确认", "text=Confirm", "text=注册", "text=Sign up", "text=跳过", "text=Skip"],
+                        size,
+                        android_pct=(0.50, 0.48),
+                        ios_pct=(0.50, 0.48),
+                    )
+                    await human_input.human_sleep(2.2, stop_event=stop_ev)
+                    continue
+
+                if stage == "interests_skip":
+                    unknown_streak = 0
+                    db.update_reg_task(task_id, step="interests_skip", detail="跳过兴趣偏好引导页")
+                    await _tap_first_matching(
+                        serial,
+                        nodes,
+                        ["text=跳过", "text=Skip", "text=下一步", "text=Next"],
+                        size,
+                    )
+                    await human_input.human_sleep(1.8, stop_event=stop_ev)
+                    continue
+
+                # unknown 状态：若密码与验证码都已提交，尝试判断是否已完成注册或需要人工确认
+                unknown_streak += 1
+                if pwd_submitted and uname_submitted and unknown_streak >= 2:
+                    row = db.get_reg_task(task_id) or row
+                    await self._complete_registration(row)
+                    return
+                if unknown_streak >= 5:
+                    await self._pause_for_manual(
+                        task_id,
+                        serial,
+                        "未能自动识别当前 TikTok 注册页面，请查看投屏协助推进后点击继续",
+                        step="unknown_screen",
+                    )
+                    return
+                await human_input.human_sleep(1.5, stop_event=stop_ev)
+
+            await self._pause_for_manual(
+                task_id,
+                serial,
+                "注册步骤超过上限，已暂停并交由人工确认当前进度",
+                step="max_steps",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.exception("注册任务 #%s 异常", task_id)
+            shot = ""
+            row = db.get_reg_task(task_id)
+            if row:
+                shot = await _capture_screen(row["serial"], task_id, "error")
+            db.update_reg_task(
+                task_id,
+                status="failed",
+                step="error",
+                detail=f"执行异常: {exc}",
+                screenshot_path=shot,
+                finished_at=time.time(),
+            )
+        finally:
+            self._tasks.pop(task_id, None)
+            self._stop_events.pop(task_id, None)
+
+
+reg_manager = RegManager()

@@ -15,9 +15,9 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import (adb, auth as _auth, db, devicepolicy, distribution,
-               netlimit as _netlimit_mod, plugins,
-               reports, risk_control, scenario, scheduler, vision,
-               warmup, warmup_profiles)
+               mail_client, netlimit as _netlimit_mod, plugins,
+               registrar, reports, risk_control, scenario, scheduler,
+               vision, warmup, warmup_profiles)
 from .config import (CAPTURES_DIR, DATA_DIR, DEVICE_REFRESH_INTERVAL, HOST,
                      MAX_FPS, MAX_SIZE, PORT, PUBLISH_TEMPLATES_DIR,
                      SNAPSHOT_INTERVAL, STATIC_DIR, UPLOADS_DIR, VIDEO_BITRATE)
@@ -264,6 +264,7 @@ async def lifespan(app: FastAPI):
     bus.info("lifespan 关闭: 停止后台任务与投屏会话")
     for t in _background:
         t.cancel()
+    await registrar.reg_manager.stop_all()
     await warmup.warmup_manager.stop_all()
     await hub.stop_all()
     await ios_hub.close_all()
@@ -3718,6 +3719,166 @@ async def api_import_warmup_plan(body: dict, _=Depends(_auth.require_user)):
     fields = _serialize_warmup_payload(data)
     plan = db.create_warmup_plan(**fields)
     return {"ok": True, "plan": plan}
+
+
+# ── 自动注册 & 邮箱池 REST API ─────────────────────────────────────────
+
+def _mask_mail_row(row: Optional[dict]) -> Optional[dict]:
+    if not row:
+        return None
+    out = dict(row)
+    has_pwd = bool(out.get("password"))
+    out["password_set"] = has_pwd
+    out["password"] = "******" if has_pwd else ""
+    return out
+
+
+@app.get("/api/reg/mail_accounts")
+async def api_list_mail_accounts(status: Optional[str] = None, _=Depends(_auth.require_user)):
+    rows = db.list_mail_configs(status=status)
+    return {"items": [_mask_mail_row(r) for r in rows]}
+
+
+@app.post("/api/reg/mail_accounts")
+async def api_save_mail_account(body: dict, _=Depends(_auth.require_user)):
+    data = dict(body or {})
+    mail_id = data.get("id")
+    email_addr = str(data.get("email") or "").strip()
+    if not email_addr or "@" not in email_addr:
+        raise HTTPException(400, "请填写有效的邮箱地址")
+
+    if mail_id:
+        existing = db.get_mail_config(int(mail_id))
+        if not existing:
+            raise HTTPException(404, "邮箱配置不存在")
+        update_fields = {
+            "label": str(data.get("label") or "").strip(),
+            "email": email_addr,
+            "username": str(data.get("username") or email_addr).strip(),
+            "imap_host": str(data.get("imap_host") or "").strip(),
+            "imap_port": int(data.get("imap_port") or 0),
+            "security": str(data.get("security") or "auto").strip().lower(),
+            "pop3_host": str(data.get("pop3_host") or "").strip(),
+            "pop3_port": int(data.get("pop3_port") or 110),
+            "status": str(data.get("status") or existing.get("status") or "available").strip(),
+        }
+        raw_pwd = str(data.get("password") or "")
+        if raw_pwd and raw_pwd != "******":
+            update_fields["password"] = raw_pwd
+        row = db.update_mail_config(int(mail_id), **update_fields)
+    else:
+        raw_pwd = str(data.get("password") or "")
+        if not raw_pwd:
+            raise HTTPException(400, "首次添加邮箱必须填写密码/授权码")
+        row = db.create_mail_config(
+            email_addr,
+            raw_pwd,
+            label=str(data.get("label") or "").strip(),
+            username=str(data.get("username") or email_addr).strip(),
+            imap_host=str(data.get("imap_host") or "").strip(),
+            imap_port=int(data.get("imap_port") or 0),
+            security=str(data.get("security") or "auto").strip().lower(),
+            pop3_host=str(data.get("pop3_host") or "").strip(),
+            pop3_port=int(data.get("pop3_port") or 110),
+            status=str(data.get("status") or "available").strip(),
+        )
+    return {"ok": True, "item": _mask_mail_row(row)}
+
+
+@app.delete("/api/reg/mail_accounts/{mail_id}")
+async def api_delete_mail_account(mail_id: int, _=Depends(_auth.require_user)):
+    if not db.get_mail_config(int(mail_id)):
+        raise HTTPException(404, "邮箱配置不存在")
+    db.delete_mail_config(int(mail_id))
+    return {"ok": True}
+
+
+@app.post("/api/reg/mail/test")
+async def api_test_mail_account(body: dict, _=Depends(_auth.require_user)):
+    data = dict(body or {})
+    mail_id = data.get("id")
+    saved = db.get_mail_config(int(mail_id)) if mail_id else None
+    if mail_id and not saved:
+        raise HTTPException(404, "邮箱配置不存在")
+
+    cfg = dict(saved or {})
+    for key in ("email", "username", "imap_host", "security", "pop3_host"):
+        if key in data and data.get(key) not in (None, ""):
+            cfg[key] = str(data[key]).strip()
+    if data.get("imap_port") not in (None, ""):
+        cfg["imap_port"] = int(data["imap_port"])
+    if data.get("pop3_port") not in (None, ""):
+        cfg["pop3_port"] = int(data["pop3_port"])
+    raw_pwd = str(data.get("password") or "")
+    if raw_pwd and raw_pwd != "******":
+        cfg["password"] = raw_pwd
+
+    res = await mail_client.async_test_mail_connection(cfg)
+    if saved:
+        db.update_mail_config(
+            int(saved["id"]),
+            last_protocol=str(res.get("protocol") or ""),
+            last_tested_at=time.time(),
+            last_error=str(res.get("error") or ""),
+        )
+    return res
+
+
+@app.get("/api/reg/tasks")
+async def api_list_reg_tasks(
+    serial: Optional[str] = None,
+    status: Optional[str] = None,
+    limit: int = 100,
+    _=Depends(_auth.require_user),
+):
+    rows = db.list_reg_tasks(serial=serial, status=status, limit=limit)
+    for r in rows:
+        r["live_running"] = registrar.reg_manager.is_task_running(int(r["id"]))
+    return {"items": rows}
+
+
+@app.post("/api/reg/start")
+async def api_start_reg_tasks(body: dict, _=Depends(_auth.require_user)):
+    data = dict(body or {})
+    serials = [str(s).strip() for s in (data.get("serials") or []) if str(s).strip()]
+    if not serials:
+        raise HTTPException(400, "请先在左侧勾选至少一台在线设备")
+    mail_id = data.get("mail_config_id")
+    res = await registrar.reg_manager.start_registration(
+        serials,
+        platform=str(data.get("platform") or "tiktok").strip().lower(),
+        mail_config_id=int(mail_id) if mail_id not in (None, "") else None,
+        mode=str(data.get("mode") or "single").strip().lower(),
+        custom_password=str(data.get("custom_password") or ""),
+        custom_username=str(data.get("custom_username") or ""),
+        birthday=str(data.get("birthday") or ""),
+    )
+    return {"ok": True, **res}
+
+
+@app.post("/api/reg/tasks/{task_id}/resume")
+async def api_resume_reg_task(task_id: int, _=Depends(_auth.require_user)):
+    try:
+        return await registrar.reg_manager.resume_after_captcha(task_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/reg/tasks/{task_id}/stop")
+async def api_stop_reg_task(task_id: int, _=Depends(_auth.require_user)):
+    row = await registrar.reg_manager.stop_task(task_id)
+    if not row:
+        raise HTTPException(404, "注册任务不存在")
+    return {"ok": True, "task": row}
+
+
+@app.delete("/api/reg/tasks/{task_id}")
+async def api_delete_reg_task(task_id: int, _=Depends(_auth.require_user)):
+    if not db.get_reg_task(int(task_id)):
+        raise HTTPException(404, "注册任务不存在")
+    await registrar.reg_manager.stop_task(task_id)
+    db.delete_reg_task(int(task_id))
+    return {"ok": True}
 
 
 @app.get("/metrics")

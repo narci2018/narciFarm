@@ -310,6 +310,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
           <span class="nav-label">运营矩阵</span>
         </button>
+        <button class="tab" data-tab="reg">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/></svg>
+          <span class="nav-label">自动注册</span>
+        </button>
         <button class="tab" data-tab="stats">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
           <span class="nav-label">使用统计</span>
@@ -923,6 +927,118 @@
           <button id="cs-run" class="btn primary">执行</button>
         </div>
         <pre id="cs-out" class="console-out"></pre>
+      </div>
+    </section>
+
+    <section id="tab-reg" class="tabpane">
+      <div class="wu-kpi-strip reg-kpi-strip">
+        <div class="wu-kpi-card">
+          <div class="wu-kpi-label">运行中 / 等候验证码</div>
+          <div class="wu-kpi-value mono" id="reg-stat-running">0</div>
+        </div>
+        <div class="wu-kpi-card">
+          <div class="wu-kpi-label">人机验证待人工接管</div>
+          <div class="wu-kpi-value mono" id="reg-stat-captcha" style="color:var(--warn)">0</div>
+        </div>
+        <div class="wu-kpi-card">
+          <div class="wu-kpi-label">已完成账号入库</div>
+          <div class="wu-kpi-value mono" id="reg-stat-success" style="color:var(--ok)">0</div>
+        </div>
+        <div class="wu-kpi-card">
+          <div class="wu-kpi-label">可用收信邮箱池</div>
+          <div class="wu-kpi-value mono" id="reg-stat-mail" style="color:var(--accent)">0 / 0</div>
+        </div>
+      </div>
+
+      <div class="pane-card">
+        <div class="reg-launch-bar">
+          <div class="reg-launch-fields">
+            <span class="wu-pill accent mono">TikTok 邮箱注册</span>
+            <select id="reg-mode" title="邮箱分配策略">
+              <option value="single">单邮箱注册</option>
+              <option value="pool">邮箱池轮询未用</option>
+              <option value="plus_alias">单邮箱 +别名分流</option>
+            </select>
+            <select id="reg-mail-select" title="选择收信邮箱"></select>
+            <input id="reg-birthday" placeholder="生日 YYYY-MM-DD (留空随机成年)">
+            <input id="reg-username" placeholder="用户名 (留空自动生成)">
+            <input id="reg-password" placeholder="登录密码 (留空随机14位强密码)">
+          </div>
+          <div class="reg-launch-actions">
+            <span class="hint mono" id="reg-selected-hint">请先在左侧设备栏勾选至少 1 台在线设备</span>
+            <button type="button" class="btn primary" id="reg-start-btn">启动选中设备注册</button>
+            <button type="button" class="btn" id="reg-refresh-btn">刷新状态</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="reg-main-grid">
+        <div class="pane-card reg-mail-col">
+          <h3>邮箱与收信服务器配置</h3>
+          <input type="hidden" id="reg-mail-id">
+          <div class="reg-mail-form">
+            <div class="reg-form-pair">
+              <label>备注标签<input id="reg-mail-label" placeholder="如：主力邮箱池"></label>
+              <label>邮箱地址<input id="reg-mail-email" placeholder="user@example.com"></label>
+            </div>
+            <div class="reg-form-pair">
+              <label>登录密码 / 授权码<input id="reg-mail-password" type="password" placeholder="邮箱登录密码 / 授权码"></label>
+              <label>安全传输协议
+                <select id="reg-mail-security">
+                  <option value="auto">自动探测 (SSL/TLS失败降级143明文)</option>
+                  <option value="ssl">SSL/TLS (993)</option>
+                  <option value="starttls">STARTTLS (143)</option>
+                  <option value="plain">明文 IMAP (143)</option>
+                  <option value="pop3">POP3 明文 (110)</option>
+                </select>
+              </label>
+            </div>
+            <div class="reg-form-triple">
+              <label>IMAP 服务器<input id="reg-mail-host" placeholder="留空按 mail.域名 推断"></label>
+              <label>端口 (0=自动)<input id="reg-mail-port" type="number" value="0" min="0" max="65535"></label>
+              <label>状态
+                <select id="reg-mail-status">
+                  <option value="available">可用</option>
+                  <option value="used">已用</option>
+                  <option value="disabled">停用</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-row" style="margin-top:8px;justify-content:flex-start;gap:8px">
+              <button type="button" class="btn small" id="reg-mail-test-btn">测试收信连通性</button>
+              <button type="button" class="btn small primary" id="reg-mail-save-btn">保存邮箱</button>
+              <button type="button" class="btn small" id="reg-mail-reset-btn">清空</button>
+            </div>
+            <div id="reg-mail-test-result" class="hint mono" style="margin-top:6px"></div>
+          </div>
+
+          <div class="wu-subpanel">
+            <h4>已保存邮箱池</h4>
+            <div class="reg-table-wrap">
+              <table class="data-table" id="reg-mail-table">
+                <thead><tr><th>邮箱与协议</th><th>状态</th><th>次数</th><th>操作</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="pane-card reg-tasks-col">
+          <h3>注册队列与 Human-in-the-loop 验证接管</h3>
+          <div id="reg-captcha-banner" class="reg-captcha-banner hidden">
+            <div class="reg-captcha-head">
+              <strong>人机验证待人工完成</strong>
+              <span class="hint">系统已严格暂停滑块/图形验证点击，请点击「投屏过验证」手动完成后，再点击「已过验证，继续」校验跳转。</span>
+            </div>
+            <div id="reg-captcha-summary" class="reg-captcha-list"></div>
+          </div>
+          <div class="reg-table-wrap">
+            <table class="data-table" id="reg-tasks-table">
+              <thead><tr><th>设备 / 策略</th><th>注册邮箱 / 账号名</th><th>密码 / 验证码</th><th>进度与状态</th><th>操作</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -1770,6 +1886,7 @@
 <script src="/static/js/qr-mini.js?v=060"></script>
 <script src="/static/js/app.js?v=060"></script>
 <script src="/static/js/warmup.js?v=060"></script>
+<script src="/static/js/reg.js?v=060"></script>
 <script src="/static/js/ui-shell.js?v=060"></script>
 </body>
 </html>

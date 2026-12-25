@@ -411,6 +411,49 @@ CREATE TABLE IF NOT EXISTS warmup_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_warmup_logs_plan_ts ON warmup_logs(plan_id, ts);
 CREATE INDEX IF NOT EXISTS idx_warmup_logs_serial ON warmup_logs(serial);
+
+CREATE TABLE IF NOT EXISTS mail_configs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  label TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL,
+  username TEXT NOT NULL DEFAULT '',
+  password TEXT NOT NULL DEFAULT '',
+  imap_host TEXT NOT NULL DEFAULT '',
+  imap_port INTEGER NOT NULL DEFAULT 0,
+  security TEXT NOT NULL DEFAULT 'auto',
+  pop3_host TEXT NOT NULL DEFAULT '',
+  pop3_port INTEGER NOT NULL DEFAULT 110,
+  status TEXT NOT NULL DEFAULT 'available',
+  used_count INTEGER NOT NULL DEFAULT 0,
+  last_protocol TEXT NOT NULL DEFAULT '',
+  last_tested_at REAL NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reg_tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  serial TEXT NOT NULL,
+  platform TEXT NOT NULL DEFAULT 'tiktok',
+  mail_config_id INTEGER,
+  email TEXT NOT NULL,
+  password TEXT NOT NULL DEFAULT '',
+  username TEXT NOT NULL DEFAULT '',
+  birthday TEXT NOT NULL DEFAULT '',
+  mode TEXT NOT NULL DEFAULT 'single',
+  status TEXT NOT NULL DEFAULT 'queued',
+  step TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '',
+  screenshot_path TEXT NOT NULL DEFAULT '',
+  otp_code TEXT NOT NULL DEFAULT '',
+  account_id INTEGER,
+  started_at REAL NOT NULL DEFAULT 0,
+  updated_at REAL NOT NULL DEFAULT 0,
+  finished_at REAL NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reg_tasks_serial ON reg_tasks(serial);
+CREATE INDEX IF NOT EXISTS idx_reg_tasks_status ON reg_tasks(status);
 """
 
 
@@ -1978,5 +2021,202 @@ def list_warmup_logs(
         f"SELECT * FROM warmup_logs{where} ORDER BY ts DESC, id DESC LIMIT ?",
         tuple(params),
     )
+
+
+# ── 自动注册邮箱与任务 CRUD ───────────────────────────────────────────
+
+def create_mail_config(
+    email: str,
+    password: str = "",
+    *,
+    label: str = "",
+    username: str = "",
+    imap_host: str = "",
+    imap_port: int = 0,
+    security: str = "auto",
+    pop3_host: str = "",
+    pop3_port: int = 110,
+    status: str = "available",
+) -> dict:
+    now = time.time()
+    sec = (security or "auto").strip().lower()
+    if sec not in ("auto", "ssl", "starttls", "plain", "pop3"):
+        sec = "auto"
+    execute(
+        """INSERT INTO mail_configs
+           (label, email, username, password, imap_host, imap_port, security, pop3_host, pop3_port, status, created_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            (label or "").strip(),
+            email.strip(),
+            (username or email).strip(),
+            password or "",
+            (imap_host or "").strip(),
+            int(imap_port or 0),
+            sec,
+            (pop3_host or "").strip(),
+            int(pop3_port or 110),
+            status or "available",
+            now,
+        ),
+    )
+    return query_one("SELECT * FROM mail_configs ORDER BY id DESC LIMIT 1", ())
+
+
+def list_mail_configs(status: Optional[str] = None) -> list[dict]:
+    if status:
+        return query(
+            "SELECT * FROM mail_configs WHERE status=? ORDER BY id DESC",
+            (status,),
+        )
+    return query("SELECT * FROM mail_configs ORDER BY id DESC", ())
+
+
+def get_mail_config(mail_id: int) -> Optional[dict]:
+    return query_one("SELECT * FROM mail_configs WHERE id=?", (int(mail_id),))
+
+
+def update_mail_config(mail_id: int, **fields) -> Optional[dict]:
+    allowed = {
+        "label",
+        "email",
+        "username",
+        "password",
+        "imap_host",
+        "imap_port",
+        "security",
+        "pop3_host",
+        "pop3_port",
+        "status",
+        "used_count",
+        "last_protocol",
+        "last_tested_at",
+        "last_error",
+    }
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not updates:
+        return get_mail_config(mail_id)
+    cols = ", ".join(f"{k}=?" for k in updates)
+    params = list(updates.values()) + [int(mail_id)]
+    execute(f"UPDATE mail_configs SET {cols} WHERE id=?", tuple(params))
+    return get_mail_config(mail_id)
+
+
+def delete_mail_config(mail_id: int) -> None:
+    execute("DELETE FROM mail_configs WHERE id=?", (int(mail_id),))
+
+
+def pick_mail_config(mail_id: Optional[int] = None, prefer_unused: bool = False) -> Optional[dict]:
+    if mail_id is not None:
+        return get_mail_config(int(mail_id))
+    if prefer_unused:
+        row = query_one(
+            "SELECT * FROM mail_configs WHERE status='available' AND used_count=0 ORDER BY id ASC LIMIT 1",
+            (),
+        )
+        if row:
+            return row
+    return query_one(
+        "SELECT * FROM mail_configs WHERE status='available' ORDER BY used_count ASC, id ASC LIMIT 1",
+        (),
+    )
+
+
+def create_reg_task(
+    serial: str,
+    email: str,
+    *,
+    platform: str = "tiktok",
+    mail_config_id: Optional[int] = None,
+    password: str = "",
+    username: str = "",
+    birthday: str = "",
+    mode: str = "single",
+    status: str = "queued",
+    step: str = "queued",
+    detail: str = "",
+) -> dict:
+    now = time.time()
+    execute(
+        """INSERT INTO reg_tasks
+           (serial, platform, mail_config_id, email, password, username, birthday, mode, status, step, detail, started_at, updated_at, created_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            serial,
+            (platform or "tiktok").lower(),
+            int(mail_config_id) if mail_config_id is not None else None,
+            email.strip(),
+            password or "",
+            username or "",
+            birthday or "",
+            mode or "single",
+            status or "queued",
+            step or "queued",
+            detail or "",
+            now,
+            now,
+            now,
+        ),
+    )
+    return query_one("SELECT * FROM reg_tasks ORDER BY id DESC LIMIT 1", ())
+
+
+def get_reg_task(task_id: int) -> Optional[dict]:
+    return query_one("SELECT * FROM reg_tasks WHERE id=?", (int(task_id),))
+
+
+def list_reg_tasks(
+    serial: Optional[str] = None,
+    status: Optional[str] = None,
+    limit: int = 100,
+) -> list[dict]:
+    limit = max(1, min(500, int(limit or 100)))
+    clauses, params = [], []
+    if serial:
+        clauses.append("serial=?")
+        params.append(serial)
+    if status:
+        clauses.append("status=?")
+        params.append(status)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(limit)
+    return query(
+        f"SELECT * FROM reg_tasks{where} ORDER BY id DESC LIMIT ?",
+        tuple(params),
+    )
+
+
+def update_reg_task(task_id: int, **fields) -> Optional[dict]:
+    allowed = {
+        "serial",
+        "platform",
+        "mail_config_id",
+        "email",
+        "password",
+        "username",
+        "birthday",
+        "mode",
+        "status",
+        "step",
+        "detail",
+        "screenshot_path",
+        "otp_code",
+        "account_id",
+        "started_at",
+        "updated_at",
+        "finished_at",
+    }
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if "updated_at" not in updates:
+        updates["updated_at"] = time.time()
+    cols = ", ".join(f"{k}=?" for k in updates)
+    params = list(updates.values()) + [int(task_id)]
+    execute(f"UPDATE reg_tasks SET {cols} WHERE id=?", tuple(params))
+    return get_reg_task(task_id)
+
+
+def delete_reg_task(task_id: int) -> None:
+    execute("DELETE FROM reg_tasks WHERE id=?", (int(task_id),))
+
 
 

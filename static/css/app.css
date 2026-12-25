@@ -1373,3 +1373,78 @@ body.is-electron .shutdown-page { height: calc(100dvh - 34px); }
   .wu-form-grid, .wu-form-grid.compact, .wu-two-col { grid-template-columns: 1fr; }
 }
 
+/* ── 自动注册工作台 (Stitch Telemetry Aligned) ──────────────────────────── */
+.reg-launch-bar {
+  display: flex; flex-direction: column; gap: 10px;
+}
+.reg-launch-fields {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}
+.reg-launch-fields input,
+.reg-launch-fields select {
+  min-width: 150px; flex: 1 1 170px;
+}
+.reg-launch-actions {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+}
+.reg-main-grid {
+  display: grid;
+  grid-template-columns: minmax(340px, 0.92fr) minmax(0, 1.58fr);
+  gap: 14px;
+  align-items: start;
+}
+.reg-mail-form {
+  display: flex; flex-direction: column; gap: 8px;
+}
+.reg-form-pair {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+}
+.reg-form-triple {
+  display: grid; grid-template-columns: 1.3fr 0.7fr 0.7fr; gap: 8px;
+}
+.reg-mail-form label {
+  display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-muted);
+}
+.reg-inline-actions {
+  display: flex; flex-wrap: wrap; gap: 4px; align-items: center;
+}
+.reg-pwd-cell {
+  display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+}
+.reg-pwd-code {
+  background: var(--surface-2); border: 1px solid var(--border);
+  padding: 2px 6px; border-radius: var(--radius-sm); font-size: 11px;
+}
+.reg-table-wrap {
+  overflow-x: auto;
+}
+.reg-captcha-banner {
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.reg-captcha-head {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px;
+}
+.reg-captcha-head strong { color: var(--warn); font-size: 13px; }
+.reg-captcha-list {
+  display: flex; flex-direction: column; gap: 6px;
+}
+.reg-captcha-item {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 6px 8px; border-radius: var(--radius-sm);
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.reg-test-ok { color: var(--ok) !important; }
+.reg-test-bad { color: var(--bad) !important; }
+
+@media (max-width: 1160px) {
+  .reg-main-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 768px) {
+  .reg-form-pair, .reg-form-triple { grid-template-columns: 1fr; }
+}
+
+
