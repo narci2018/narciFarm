@@ -659,6 +659,14 @@ async def input_text_unicode(serial: str, text: str) -> bool:
         await _call_ios(ios_hub.input_text(serial, text))
         return True
     if text.isascii():
+        # 对于包含 ! & # * ( ) 等 shell 敏感符号的 ASCII 密码/邮箱，用单引号安全传递，避免被 Android ash 截断
+        if any(ch in text for ch in "!&#*()+?=<>;|'~"):
+            await _run_ok(
+                ["shell", f"input text {shlex.quote(text.replace(' ', '%s'))}"],
+                device=serial,
+                timeout=20,
+            )
+            return True
         await input_text(serial, text)
         return True
     # 1) 若当前存在活跃 scrcpy 会话，利用 scrcpy SetClipboard + paste 注入中文

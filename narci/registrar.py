@@ -202,13 +202,22 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     if any(c in blob for c in otp_cues):
         return {"stage": "otp_entry"}
 
-    # 2) 设置密码页
+    # 2) 设置/选择密码页（「选择密码」「创建密码」「8-20 个字符」等）
     pwd_cues = (
+        "选择密码",
         "创建密码",
         "设置密码",
+        "输入密码",
+        "密码必须包含",
+        "choose password",
         "create password",
+        "enter password",
+        "set password",
+        "8-20 个字符",
         "8 至 20 个字符",
         "8 to 20 characters",
+        "8-20 characters",
+        "特殊字符",
     )
     if any(c in blob for c in pwd_cues):
         return {"stage": "password_entry"}
@@ -400,6 +409,7 @@ async def _type_into_input(
     *,
     fallback_pct: tuple[float, float] = (0.45, 0.36),
     stop_event: Optional[asyncio.Event] = None,
+    clear_existing: bool = True,
 ) -> bool:
     tapped = await _tap_or_fallback(
         serial,
@@ -411,7 +421,31 @@ async def _type_into_input(
     )
     if not tapped:
         return False
-    await human_input.human_sleep(0.45, stop_event=stop_event)
+    await human_input.human_sleep(0.4, stop_event=stop_event)
+    if clear_existing and not ios_hub.is_ios(serial):
+        placeholders = {"", "用户名", "密码", "电子邮件地址", "手机号码", "username", "password", "email", "email address", "phone number"}
+        has_clear_btn = any(
+            (n.get("desc") or n.get("content_desc") or "") in ("清除文字", "Clear", "Clear text")
+            for n in (nodes or [])
+        )
+        has_prefilled = any(
+            "edittext" in str(n.get("class") or "").lower()
+            and str(n.get("text") or "").strip().lower() not in placeholders
+            for n in (nodes or [])
+        )
+        if has_clear_btn or has_prefilled:
+            live_nodes = await _dump_nodes(serial)
+            if await _tap_first_matching(serial, live_nodes, ["desc=清除文字", "desc~=Clear"], size):
+                await human_input.human_sleep(0.3, stop_event=stop_event)
+                await _tap_or_fallback(
+                    serial,
+                    live_nodes,
+                    selectors,
+                    size,
+                    android_pct=fallback_pct,
+                    ios_pct=fallback_pct,
+                )
+                await human_input.human_sleep(0.25, stop_event=stop_event)
     await adb.input_text_unicode(serial, text)
     await human_input.human_sleep(0.4, stop_event=stop_event)
     return True
@@ -707,7 +741,15 @@ class RegManager:
         return await _tap_or_fallback(
             serial,
             nodes_after or nodes,
-            ["text=下一步", "text=Next", "text=继续", "text=Continue"],
+            [
+                f"id={TIKTOK_ANDROID_PKG}:id/i2o",
+                f"id={TIKTOK_ANDROID_PKG}:id/eug",
+                f"id={TIKTOK_ANDROID_PKG}:id/ms0",
+                "text=下一步",
+                "text=Next",
+                "text=继续",
+                "text=Continue",
+            ],
             size,
             android_pct=(0.50, 0.56),
             ios_pct=(0.50, 0.56),
@@ -754,7 +796,7 @@ class RegManager:
 
             otp_done = bool(row.get("otp_code"))
             email_submitted = False
-            pwd_submitted = False
+            pwd_attempts = 0
             uname_submitted = False
             uname_attempts = 0
             unknown_streak = 0
@@ -1068,12 +1110,18 @@ class RegManager:
 
                 if stage == "password_entry":
                     unknown_streak = 0
-                    if not pwd_submitted:
-                        db.update_reg_task(task_id, step="password_entry", detail="自动设置高强度登录密码")
+                    if pwd_attempts < 2:
+                        pwd_attempts += 1
+                        db.update_reg_task(
+                            task_id,
+                            step="password_entry",
+                            detail=f"自动填写高强度登录密码（第 {pwd_attempts} 次）",
+                        )
                         await _type_into_input(
                             serial,
                             nodes,
                             [
+                                f"id={TIKTOK_ANDROID_PKG}:id/k5o",
                                 "class=android.widget.EditText",
                                 "text~=密码",
                                 "text~=Password",
@@ -1081,24 +1129,40 @@ class RegManager:
                             ],
                             row["password"],
                             size,
-                            fallback_pct=(0.45, 0.34),
+                            fallback_pct=(0.45, 0.25),
                             stop_event=stop_ev,
+                            clear_existing=True,
                         )
-                        pwd_submitted = True
                         await human_input.human_sleep(0.6, stop_event=stop_ev)
-                    nodes = await _dump_nodes(serial)
-                    if match_keywords_in_nodes(nodes, CAPTCHA_KEYWORDS):
+                        nodes = await _dump_nodes(serial)
+                        if match_keywords_in_nodes(nodes, CAPTCHA_KEYWORDS):
+                            continue
+                        await _tap_or_fallback(
+                            serial,
+                            nodes,
+                            [
+                                f"id={TIKTOK_ANDROID_PKG}:id/i2q",
+                                f"id={TIKTOK_ANDROID_PKG}:id/ms0",
+                                "text=下一步",
+                                "text=Next",
+                                "text=继续",
+                                "text=Continue",
+                                "text=确认",
+                                "text=Confirm",
+                            ],
+                            size,
+                            android_pct=(0.50, 0.45),
+                            ios_pct=(0.50, 0.48),
+                        )
+                        await human_input.human_sleep(2.0, stop_event=stop_ev)
                         continue
-                    await _tap_or_fallback(
+                    await self._pause_for_manual(
+                        task_id,
                         serial,
-                        nodes,
-                        ["text=继续", "text=Continue", "text=下一步", "text=Next", "text=确认", "text=Confirm"],
-                        size,
-                        android_pct=(0.50, 0.92),
-                        ios_pct=(0.50, 0.48),
+                        "密码提交未跳转，请查看投屏提示（如账号受限/风控）后手动处理",
+                        step="password_failed",
                     )
-                    await human_input.human_sleep(2.0, stop_event=stop_ev)
-                    continue
+                    return
 
                 if stage == "username_entry":
                     unknown_streak = 0
@@ -1199,9 +1263,9 @@ class RegManager:
                     await human_input.human_sleep(1.5, stop_event=stop_ev)
                     continue
 
-                # unknown 状态：若密码与验证码都已提交，尝试判断是否已完成注册或需要人工确认
+                # unknown 状态：若密码与用户名均已尝试且无法识别引导页，保守判定是否已完成或转人工
                 unknown_streak += 1
-                if pwd_submitted and uname_submitted and unknown_streak >= 2:
+                if pwd_attempts > 0 and uname_submitted and unknown_streak >= 2:
                     row = db.get_reg_task(task_id) or row
                     await self._complete_registration(row)
                     return
