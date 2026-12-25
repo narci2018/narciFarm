@@ -253,6 +253,10 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     if any(c in blob for c in login_sheet_cues) and ("注册 tiktok" not in blob and "sign up for tiktok" not in blob):
         return {"stage": "login_sheet"}
 
+    # 4b) 「注册或登录」底栏弹窗（「创建账号」+「登录现有账号」，必须在 login_landing 前匹配！）
+    if any(c in blob for c in ("注册或登录", "创建账号", "create account", "sign up or log in")):
+        return {"stage": "create_account_sheet"}
+
     # 5) 注册/登录方式选择页（「注册 TikTok / 使用电子邮箱 / 使用手机或邮箱」）
     method_cues = (
         "使用电子邮箱",
@@ -822,6 +826,25 @@ class RegManager:
                     if not tapped:
                         await human_input.human_tap_pct(serial, 0.50, 0.53, size)
                     await human_input.human_sleep(1.5, stop_event=stop_ev)
+                    continue
+
+                if stage == "create_account_sheet":
+                    unknown_streak = 0
+                    db.update_reg_task(task_id, step="open_create_account", detail="点击「注册或登录」弹窗中的「创建账号」")
+                    await _tap_or_fallback(
+                        serial,
+                        nodes,
+                        [
+                            f"id={TIKTOK_ANDROID_PKG}:id/eh9",
+                            "text=创建账号",
+                            "text=Create account",
+                            "text~=Create account",
+                        ],
+                        size,
+                        android_pct=(0.50, 0.83),
+                        ios_pct=(0.50, 0.83),
+                    )
+                    await human_input.human_sleep(1.8, stop_event=stop_ev)
                     continue
 
                 if stage == "login_sheet":

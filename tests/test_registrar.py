@@ -213,6 +213,7 @@ def test_registrar_generators_and_screen_detection():
     assert alias == "tshkj+dev01@example.com"
 
     assert registrar.detect_screen_stage([{"text": "登录现有账号"}])["stage"] == "login_landing"
+    assert registrar.detect_screen_stage([{"text": "注册或登录"}, {"text": "创建账号"}, {"text": "登录现有账号"}])["stage"] == "create_account_sheet"
     assert registrar.detect_screen_stage([{"text": "欢迎回来"}, {"text": "还没有账号？注册"}])["stage"] == "login_sheet"
     assert registrar.detect_screen_stage([{"text": "注册 TikTok"}, {"text": "使用电子邮箱"}])["stage"] == "method_chooser"
     assert registrar.detect_screen_stage([{"text": "使用手机或邮箱"}])["stage"] == "method_chooser"
