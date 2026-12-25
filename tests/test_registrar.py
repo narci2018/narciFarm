@@ -225,6 +225,7 @@ def test_registrar_generators_and_screen_detection():
     assert registrar.detect_screen_stage([{"text": "查看你的邮箱"}, {"text": "重新发送验证码"}])["stage"] == "otp_entry"
     assert registrar.detect_screen_stage([{"text": "输入 6 位验证码"}])["stage"] == "otp_entry"
     assert registrar.detect_screen_stage([{"text": "创建密码"}])["stage"] == "password_entry"
+    assert registrar.detect_screen_stage([{"text": "选择用户名"}, {"text": "下一步"}])["stage"] == "username_entry"
     assert registrar.detect_screen_stage([{"text": "编辑资料"}])["stage"] == "logged_in"
 
 

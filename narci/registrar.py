@@ -82,7 +82,12 @@ SAFE_POPUP_DISMISS: tuple[str, ...] = (
     "While using the app",
     "始终允许",
     "暂不更新",
+    "暂不",
+    "暂不启用",
+    "以后再说",
     "Not now",
+    "不允许",
+    "Don't allow",
     "知道了",
     "Got it",
 )
@@ -208,11 +213,18 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     if any(c in blob for c in pwd_cues):
         return {"stage": "password_entry"}
 
-    # 3) 创建昵称 / 用户名 / 兴趣选择页
+    # 3) 选择/创建用户名 / 昵称 / 兴趣与权限引导页
     uname_cues = (
+        "选择用户名",
+        "选择你账号的用户名",
         "创建用户名",
         "设置用户名",
         "创建昵称",
+        "choose username",
+        "choose your username",
+        "pick a username",
+        "enter username",
+        "create a username",
         "create username",
         "add your name",
         "what's your nickname",
@@ -223,6 +235,10 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     interest_cues = ("选择你的兴趣", "选择你感兴趣的内容", "choose your interests")
     if any(c in blob for c in interest_cues):
         return {"stage": "interests_skip"}
+
+    onboarding_cues = ("同步通讯录", "查找好友", "允许通讯录", "sync contacts", "find your friends")
+    if any(c in blob for c in onboarding_cues):
+        return {"stage": "onboarding_skip"}
 
     # 4) 欢迎回来 / 添加账号 / 登录底栏弹窗（「欢迎回来」+「还没有账号？注册」）
     login_sheet_cues = (
@@ -286,8 +302,13 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
         return {"stage": "login_landing"}
 
     # 8) 已登录主页态特征
-    logged_cues = ("编辑资料", "edit profile", "粉丝", "followers", "获赞", "likes")
-    if any(c in blob for c in logged_cues) and "登录" not in blob:
+    logged_cues = ("编辑资料", "edit profile", "分享主页", "share profile", "粉丝", "followers", "获赞", "likes")
+    if (
+        any(c in blob for c in logged_cues)
+        and "登录现有账号" not in blob
+        and "log in or sign up" not in blob
+        and "还没有账号" not in blob
+    ):
         return {"stage": "logged_in"}
 
     # 9) 底部导航存在（可先点右下角「主页 / Profile」）
@@ -731,6 +752,7 @@ class RegManager:
             email_submitted = False
             pwd_submitted = False
             uname_submitted = False
+            uname_attempts = 0
             unknown_streak = 0
 
             for _step_idx in range(28):
@@ -1057,13 +1079,31 @@ class RegManager:
 
                 if stage == "username_entry":
                     unknown_streak = 0
-                    if not uname_submitted:
-                        db.update_reg_task(task_id, step="username_entry", detail=f"设置账号名称 {row['username']}")
-                        # 若存在「跳过 / Skip」且用户名非必填，优先填写用户名；填写完点确认
+                    if uname_attempts < 3:
+                        if uname_attempts == 0 and not uname_submitted:
+                            target_uname = row.get("username") or generate_username(row["email"].split("@", 1)[0])
+                        else:
+                            # 若用户名已被占用或格式校验未通过，自动更换随机用户名并同步到任务记录
+                            target_uname = generate_username(row["email"].split("@", 1)[0])
+                            db.update_reg_task(task_id, username=target_uname)
+                            row["username"] = target_uname
+                        uname_attempts += 1
+                        db.update_reg_task(
+                            task_id,
+                            step="username_entry",
+                            detail=f"自动填写随机用户名 {target_uname}（第 {uname_attempts} 次）",
+                        )
+                        # 若输入框旁存在「清除文字」图标，先点清除再输入
+                        if await _tap_first_matching(serial, nodes, ["desc=清除文字", "desc~=Clear"], size):
+                            await human_input.human_sleep(0.4, stop_event=stop_ev)
+                            nodes = await _dump_nodes(serial)
+                            if match_keywords_in_nodes(nodes, CAPTCHA_KEYWORDS):
+                                continue
                         await _type_into_input(
                             serial,
                             nodes,
                             [
+                                f"id={TIKTOK_ANDROID_PKG}:id/k5o",
                                 "class=android.widget.EditText",
                                 "text~=用户名",
                                 "text~=昵称",
@@ -1071,26 +1111,46 @@ class RegManager:
                                 "text~=nickname",
                                 "class=XCUIElementTypeTextField",
                             ],
-                            row["username"],
+                            target_uname,
                             size,
-                            fallback_pct=(0.45, 0.34),
+                            fallback_pct=(0.45, 0.30),
                             stop_event=stop_ev,
                         )
                         uname_submitted = True
                         await human_input.human_sleep(0.6, stop_event=stop_ev)
-                    nodes = await _dump_nodes(serial)
-                    if match_keywords_in_nodes(nodes, CAPTCHA_KEYWORDS):
+                        nodes = await _dump_nodes(serial)
+                        if match_keywords_in_nodes(nodes, CAPTCHA_KEYWORDS):
+                            continue
+                        await _tap_or_fallback(
+                            serial,
+                            nodes,
+                            [
+                                f"id={TIKTOK_ANDROID_PKG}:id/i2o",
+                                f"id={TIKTOK_ANDROID_PKG}:id/ms0",
+                                "text=下一步",
+                                "text=Next",
+                                "text=继续",
+                                "text=Continue",
+                                "text=确认",
+                                "text=Confirm",
+                                "text=注册",
+                                "text=Sign up",
+                                "text=跳过",
+                                "text=Skip",
+                            ],
+                            size,
+                            android_pct=(0.50, 0.40),
+                            ios_pct=(0.50, 0.48),
+                        )
+                        await human_input.human_sleep(2.2, stop_event=stop_ev)
                         continue
-                    await _tap_or_fallback(
+                    await self._pause_for_manual(
+                        task_id,
                         serial,
-                        nodes,
-                        ["text=继续", "text=Continue", "text=确认", "text=Confirm", "text=注册", "text=Sign up", "text=跳过", "text=Skip"],
-                        size,
-                        android_pct=(0.50, 0.92),
-                        ios_pct=(0.50, 0.48),
+                        "连续尝试 3 个随机用户名均未能通过，请检查投屏提示（如账号已限流/验证）后手动处理",
+                        step="username_failed",
                     )
-                    await human_input.human_sleep(2.2, stop_event=stop_ev)
-                    continue
+                    return
 
                 if stage == "interests_skip":
                     unknown_streak = 0
@@ -1098,10 +1158,22 @@ class RegManager:
                     await _tap_first_matching(
                         serial,
                         nodes,
-                        ["text=跳过", "text=Skip", "text=下一步", "text=Next"],
+                        ["text=跳过", "text=Skip", "text=下一步", "text=Next", "text=继续", "text=Continue"],
                         size,
                     )
                     await human_input.human_sleep(1.8, stop_event=stop_ev)
+                    continue
+
+                if stage == "onboarding_skip":
+                    unknown_streak = 0
+                    db.update_reg_task(task_id, step="onboarding_skip", detail="自动跳过通讯录/权限引导")
+                    await _tap_first_matching(
+                        serial,
+                        nodes,
+                        ["text=跳过", "text=Skip", "text=不允许", "text=Don't allow", "text=暂不", "text=Not now"],
+                        size,
+                    )
+                    await human_input.human_sleep(1.5, stop_event=stop_ev)
                     continue
 
                 # unknown 状态：若密码与验证码都已提交，尝试判断是否已完成注册或需要人工确认
