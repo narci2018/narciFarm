@@ -731,3 +731,97 @@ def test_reg_api_web_mode_and_registered_archive(isolated_db, monkeypatch):
         assert r_arch.json()["count"] >= 1
         assert any(it["email"] == "archived.one@tk168.example.com" for it in r_arch.json()["items"])
         tc.delete(f"/api/reg/mail_accounts/{mid}", headers=headers)
+
+
+def test_pre_reg_auto_logout_and_first_launch_onboarding(isolated_db, monkeypatch):
+    # 1) 状态机识别：首次启动与已登录退出流程各界面
+    assert registrar.detect_screen_stage([
+        {"text": "服务条款"}, {"text": "隐私政策"}, {"text": "同意并继续"},
+    ])["stage"] == "first_launch_terms"
+    assert registrar.detect_screen_stage([{"text": "选择你的兴趣"}, {"text": "跳过"}])["stage"] == "interests_skip"
+    assert registrar.detect_screen_stage([{"text": "向上滑动观看更多视频"}])["stage"] == "swipe_tutorial"
+    assert registrar.detect_screen_stage([
+        {"text": "@user9151487905001"}, {"text": "完善主页"}, {"text": "粉丝"}, {"desc": "主页菜单"},
+    ])["stage"] == "logged_in"
+    assert registrar.detect_screen_stage([
+        {"text": "动态中心"}, {"text": "设置与隐私"},
+    ])["stage"] == "profile_menu"
+    assert registrar.detect_screen_stage([
+        {"text": "设置与隐私"}, {"text": "退出登录"},
+    ])["stage"] == "settings_logout"
+    assert registrar.detect_screen_stage([
+        {"text": "确定要退出登录吗？"}, {"text": "退出登录"}, {"text": "取消"},
+    ])["stage"] == "logout_confirm"
+
+    # 2) 实流校验：已登录账号先自动退出 -> 首次引导 -> 进入登录/注册页 -> 正常走完新账号注册
+    mc = db.create_mail_config("catch@example.com", "pw", imap_host="mail.example.com", security="plain", alias_pattern="*@tk168.example.com")
+    screens = [
+        # 已登录账号主页 -> 绝不误判为注册成功，而是点「主页菜单」
+        [{"text": "完善主页"}, {"text": "粉丝"}, {"desc": "主页菜单", "center": (1006, 131)}],
+        [{"text": "动态中心"}, {"text": "设置与隐私", "center": (621, 1100)}],
+        [{"text": "设置与隐私"}, {"text": "隐私中心"}],
+        [{"text": "设置与隐私"}, {"text": "退出登录", "center": (232, 1865)}],
+        [{"text": "确定要退出登录吗？"}, {"text": "退出登录", "center": (540, 1867)}, {"text": "取消"}],
+        # 退出后进入首次引导页或信息流 -> 切换主页 -> 注册
+        [{"text": "服务条款"}, {"text": "隐私政策"}, {"text": "同意并继续", "center": (540, 1800)}],
+        [{"text": "向上滑动观看", "center": (540, 1000)}],
+        [{"text": "首页"}, {"desc": "主页", "id": "com.zhiliaoapp.musically:id/n19", "center": (972, 2029)}],
+        [{"text": "登录现有账号"}, {"text": "登录", "id": "com.zhiliaoapp.musically:id/ch6", "center": (540, 1098)}],
+        [{"text": "注册或登录"}, {"text": "创建账号", "id": "com.zhiliaoapp.musically:id/eh9", "center": (540, 1836)}, {"text": "登录现有账号"}],
+        [{"text": "输入电子邮件地址"}, {"class": "android.widget.EditText", "center": (540, 521)}, {"text": "继续", "id": "com.zhiliaoapp.musically:id/eug", "center": (540, 1939)}],
+        [{"text": "输入电子邮件地址"}, {"class": "android.widget.EditText", "text": "x@tk168.example.com", "center": (540, 521)}, {"text": "继续", "id": "com.zhiliaoapp.musically:id/eug", "center": (540, 1939)}],
+        [{"text": "查看你的邮箱"}, {"text": "重新发送验证码"}],
+        [{"text": "查看你的邮箱"}, {"class": "android.widget.EditText", "center": (540, 594)}],
+        [{"text": "查看你的邮箱"}, {"class": "android.widget.EditText", "center": (540, 594)}],
+        [{"text": "选择密码"}, {"class": "android.widget.EditText", "center": (466, 511)}, {"text": "下一步", "center": (540, 997)}],
+        [{"text": "选择密码"}, {"class": "android.widget.EditText", "text": "pwd", "center": (466, 511)}, {"text": "下一步", "center": (540, 997)}],
+        [{"text": "选择用户名"}, {"class": "android.widget.EditText", "center": (466, 626)}, {"text": "下一步", "center": (540, 845)}],
+        [{"text": "选择用户名"}, {"class": "android.widget.EditText", "text": "uname", "center": (466, 626)}, {"text": "下一步", "center": (540, 845)}],
+        [{"text": "完善主页"}, {"text": "粉丝"}, {"desc": "主页菜单", "center": (1006, 131)}],
+    ]
+    idx = {"i": 0}
+    actions = []
+
+    async def fake_dump(serial, timeout=12):
+        cur = idx["i"]
+        if cur < len(screens) - 1:
+            idx["i"] += 1
+        return screens[cur]
+
+    monkeypatch.setattr(adb, "list_devices", lambda: asyncio.sleep(0, result=[{"serial": "192.168.11.60:5555", "state": "device"}]))
+    monkeypatch.setattr(adb, "ensure_awake", lambda s: asyncio.sleep(0))
+    monkeypatch.setattr(adb, "get_screen_size", lambda s: asyncio.sleep(0, result=(1080, 2220)))
+    monkeypatch.setattr(adb, "launch_app", lambda s, p: asyncio.sleep(0))
+    monkeypatch.setattr(adb, "dump_hierarchy", fake_dump)
+    monkeypatch.setattr(adb, "input_swipe", lambda s, x1, y1, x2, y2, duration_ms=280: asyncio.sleep(0, result=actions.append(("swipe", y1, y2))))
+    monkeypatch.setattr(adb, "input_text_unicode", lambda s, t: asyncio.sleep(0, result=actions.append(("text", t))))
+    monkeypatch.setattr(adb, "screenshot_bytes", lambda s, timeout=15: asyncio.sleep(0, result=b"\x89PNG\r\n\x1a\n"))
+    monkeypatch.setattr(human_input, "human_tap", lambda s, x, y, size, bounds=None: asyncio.sleep(0, result=actions.append(("tap", x, y))))
+    monkeypatch.setattr(human_input, "human_tap_pct", lambda s, xp, yp, size: asyncio.sleep(0))
+    monkeypatch.setattr(human_input, "human_sleep", lambda sec, stop_event=None: asyncio.sleep(0))
+    monkeypatch.setattr(mail_client, "async_snapshot_uids", lambda cfg: asyncio.sleep(0, result={"1"}))
+    monkeypatch.setattr(mail_client, "poll_verification_code", lambda *a, **kw: asyncio.sleep(0, result={"code": "558899", "protocol": "imap_plain", "uid": "2"}))
+
+    async def run_flow():
+        res = await registrar.reg_manager.start_registration(
+            ["192.168.11.60:5555"],
+            mail_config_id=mc["id"],
+            mode="plus_alias",
+        )
+        tid = res["started"][0]["id"]
+        for _ in range(60):
+            row = db.get_reg_task(tid)
+            if row["status"] == "success":
+                break
+            await asyncio.sleep(0.02)
+        done = db.get_reg_task(tid)
+        assert done["status"] == "success"
+        assert done["otp_code"] == "558899"
+        # 确认过程中执行了退出登录与滚动/引导滑动
+        assert ("tap", 1006, 131) in actions
+        assert ("tap", 621, 1100) in actions
+        assert ("tap", 232, 1865) in actions
+        assert ("tap", 540, 1867) in actions
+        assert any(a[0] == "swipe" for a in actions)
+
+    asyncio.run(run_flow())

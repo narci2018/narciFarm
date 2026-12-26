@@ -293,13 +293,48 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     if any(c in blob for c in uname_cues):
         return {"stage": "username_entry"}
 
-    interest_cues = ("选择你的兴趣", "选择你感兴趣的内容", "choose your interests")
+    interest_cues = (
+        "选择你的兴趣",
+        "选择你感兴趣的内容",
+        "选择兴趣",
+        "告诉我们你的兴趣",
+        "choose your interests",
+        "pick your interests",
+    )
     if any(c in blob for c in interest_cues):
         return {"stage": "interests_skip"}
+
+    if any(c in blob for c in ("向上滑动", "上滑观看", "swipe up", "开始观看", "start watching")):
+        return {"stage": "swipe_tutorial"}
 
     onboarding_cues = ("同步通讯录", "查找好友", "允许通讯录", "sync contacts", "find your friends")
     if any(c in blob for c in onboarding_cues):
         return {"stage": "onboarding_skip"}
+
+    # 3b) 首次启动条款与隐私协议页
+    if (
+        ("服务条款" in blob or "terms of service" in blob)
+        and ("隐私政策" in blob or "privacy policy" in blob)
+        and ("同意并继续" in blob or "agree and continue" in blob or "继续" in blob)
+        and "注册 tiktok" not in blob
+        and "sign up for tiktok" not in blob
+        and "选择用户名" not in blob
+    ):
+        return {"stage": "first_launch_terms"}
+
+    # 3c) 自动退出已有账号弹窗/设置页（必须在 logged_in 前识别）
+    if ("确定要退出登录吗" in blob or "are you sure you want to log out" in blob) and (
+        "退出登录" in blob or "log out" in blob
+    ):
+        return {"stage": "logout_confirm"}
+
+    if ("设置与隐私" in blob or "settings and privacy" in blob) and (
+        "动态中心" in blob or "你的二维码" in blob or "余额" in blob or "activity center" in blob or "balance" in blob
+    ):
+        return {"stage": "profile_menu"}
+
+    if ("设置与隐私" in blob or "settings and privacy" in blob) and "主页菜单" not in blob:
+        return {"stage": "settings_logout"}
 
     # 4) 欢迎回来 / 添加账号 / 登录底栏弹窗（「欢迎回来」+「还没有账号？注册」）
     login_sheet_cues = (
@@ -367,12 +402,26 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
         return {"stage": "login_landing"}
 
     # 8) 已登录主页态特征
-    logged_cues = ("编辑资料", "edit profile", "分享主页", "share profile", "粉丝", "followers", "获赞", "likes")
+    logged_cues = (
+        "编辑资料",
+        "edit profile",
+        "完善主页",
+        "添加个人简介",
+        "分享主页",
+        "share profile",
+        "粉丝",
+        "followers",
+        "获赞",
+        "likes",
+        "主页菜单",
+    )
     if (
         any(c in blob for c in logged_cues)
         and "登录现有账号" not in blob
         and "log in or sign up" not in blob
         and "还没有账号" not in blob
+        and "注册或登录" not in blob
+        and "欢迎回来" not in blob
     ):
         return {"stage": "logged_in"}
 
@@ -966,15 +1015,20 @@ class RegManager:
             pwd_attempts = 0
             uname_submitted = False
             uname_attempts = 0
+            logout_scrolls = 0
             unknown_streak = 0
+            progressed_before = str(row.get("step") or "") in (
+                "otp_entry", "fill_otp", "password_entry", "username_entry", "interests_skip", "onboarding_skip"
+            )
 
-            for _step_idx in range(28):
+            for _step_idx in range(42):
                 if stop_ev.is_set():
                     return
 
                 nodes = await _dump_nodes(serial)
                 stage_info = detect_screen_stage(nodes)
                 stage = stage_info.get("stage", "unknown")
+                reg_progressed = progressed_before or email_submitted or otp_done or (pwd_attempts > 0) or (uname_attempts > 0)
 
                 # 任何时刻命中 CAPTCHA / 安全验证：严格立即暂停，禁止任何点击
                 if stage == "captcha":
@@ -995,18 +1049,116 @@ class RegManager:
                     await human_input.human_sleep(1.2, stop_event=stop_ev)
                     continue
 
+                if stage == "first_launch_terms":
+                    unknown_streak = 0
+                    db.update_reg_task(task_id, step="first_launch", detail="首次启动：自动同意条款并继续")
+                    await _tap_or_fallback(
+                        serial,
+                        nodes,
+                        ["text=同意并继续", "text=Agree and continue", "text=继续", "text=Continue"],
+                        size,
+                        android_pct=(0.50, 0.85),
+                        ios_pct=(0.50, 0.85),
+                    )
+                    await human_input.human_sleep(1.6, stop_event=stop_ev)
+                    continue
+
+                if stage == "swipe_tutorial":
+                    unknown_streak = 0
+                    db.update_reg_task(task_id, step="first_launch_swipe", detail="首次启动：自动完成引导滑动")
+                    tapped_skip = await _tap_first_matching(
+                        serial,
+                        nodes,
+                        ["text=开始观看", "text=Start watching", "text=跳过", "text=Skip"],
+                        size,
+                    )
+                    if not tapped_skip:
+                        await adb.input_swipe(serial, int(size[0] * 0.5), int(size[1] * 0.72), int(size[0] * 0.5), int(size[1] * 0.28), duration_ms=280)
+                    await human_input.human_sleep(1.5, stop_event=stop_ev)
+                    continue
+
+                if stage == "profile_menu":
+                    unknown_streak = 0
+                    db.update_reg_task(task_id, step="profile_menu", detail="自动打开「设置与隐私」以退出旧账号")
+                    await _tap_or_fallback(
+                        serial,
+                        nodes,
+                        ["text=设置与隐私", "desc=设置与隐私", "text=Settings and privacy", "desc=Settings and privacy"],
+                        size,
+                        android_pct=(0.55, 0.52),
+                        ios_pct=(0.55, 0.52),
+                    )
+                    await human_input.human_sleep(1.5, stop_event=stop_ev)
+                    continue
+
+                if stage == "settings_logout":
+                    unknown_streak = 0
+                    db.update_reg_task(task_id, step="settings_logout", detail="查找并点击「退出登录」")
+                    hit_logout = await _tap_first_matching(
+                        serial,
+                        nodes,
+                        ["text=退出登录", "desc=退出登录", "text=Log out", "desc=Log out"],
+                        size,
+                    )
+                    if not hit_logout and logout_scrolls < 6:
+                        logout_scrolls += 1
+                        await adb.input_swipe(serial, int(size[0] * 0.5), int(size[1] * 0.78), int(size[0] * 0.5), int(size[1] * 0.24), duration_ms=280)
+                    await human_input.human_sleep(1.2, stop_event=stop_ev)
+                    continue
+
+                if stage == "logout_confirm":
+                    unknown_streak = 0
+                    db.update_reg_task(task_id, step="logout_confirm", detail="确认退出当前已登录账号")
+                    await _tap_or_fallback(
+                        serial,
+                        nodes,
+                        ["text=退出登录", "desc=退出登录", "text=Log out", "desc=Log out"],
+                        size,
+                        android_pct=(0.50, 0.89),
+                        ios_pct=(0.50, 0.89),
+                    )
+                    logout_scrolls = 0
+                    await human_input.human_sleep(2.5, stop_event=stop_ev)
+                    continue
+
                 if stage == "logged_in":
+                    if not reg_progressed:
+                        unknown_streak = 0
+                        db.update_reg_task(task_id, step="logout_existing", detail="检测到当前已登录其他账号，正在自动退出后再开始注册")
+                        await _tap_or_fallback(
+                            serial,
+                            nodes,
+                            [
+                                "desc=主页菜单",
+                                "desc=菜单",
+                                "desc=Menu",
+                                "desc=Profile menu",
+                                f"id={TIKTOK_ANDROID_PKG}:id/txc",
+                            ],
+                            size,
+                            android_pct=(0.93, 0.06),
+                            ios_pct=(0.93, 0.06),
+                        )
+                        await human_input.human_sleep(1.4, stop_event=stop_ev)
+                        continue
                     row = db.get_reg_task(task_id) or row
                     await self._complete_registration(row)
                     return
 
                 if stage == "main_shell":
                     unknown_streak = 0
-                    db.update_reg_task(task_id, step="open_profile", detail="切换到主页标签页")
+                    db.update_reg_task(task_id, step="open_profile", detail="切换到个人主页标签页")
                     await _tap_or_fallback(
                         serial,
                         nodes,
-                        ["text=主页", "desc=主页", "text=Profile", "desc=Profile", "text=Me"],
+                        [
+                            f"id={TIKTOK_ANDROID_PKG}:id/n19",
+                            "text=主页",
+                            "desc=主页",
+                            "text=Profile",
+                            "desc=Profile",
+                            "text=Me",
+                        ],
                         size,
                         android_pct=(0.90, 0.96),
                         ios_pct=(0.90, 0.94),
