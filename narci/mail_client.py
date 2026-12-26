@@ -118,13 +118,14 @@ def extract_otp_code(
     if not text.strip():
         return None
 
-    # 清除 URL 与 CSS 颜色值中的干扰数字
+    # 清除 URL、CSS 颜色值及 @用户名 句柄（如 @nova332816）中的干扰数字
     cleaned = re.sub(r"https?://\S+", " ", text)
     cleaned = re.sub(r"#[0-9a-fA-F]{6}\b", " ", cleaned)
+    cleaned = re.sub(r"@[A-Za-z0-9_.-]+", " ", cleaned)
 
     # 1) 关键词后紧跟验证码: "verification code: 123456" / "验证码：123456"
     kw_after = re.compile(
-        rf"(?is)(?:验证码|校验码|动态码|确认码|verification\s*code|security\s*code|one[-\s]*time\s*code|passcode|otp|code\s*(?:is|:|：))"
+        rf"(?is)(?:验证码|校验码|动态码|确认码|verification\s*code|security\s*code|one[-\s]*time\s*code|passcode|otp|6[-\s]*digit\s*code|6\s*位验证码|code\s*(?:is|:|：))"
         rf"[^\d\n]{{0,32}}?(\d{{{min_len},{max_len}}})\b"
     )
     matches = [m.group(1) for m in kw_after.finditer(cleaned)]
@@ -135,9 +136,9 @@ def extract_otp_code(
     if matches:
         return matches[0]
 
-    # 2) 数字后紧跟提示词: "123456 is your verification code"
+    # 2) 数字后紧跟提示词: "123456 is your verification code" / "481374 是你的 6 位验证码"
     kw_before = re.compile(
-        rf"(?is)\b(\d{{{min_len},{max_len}}})\b[^\n]{{0,24}}?(?:is\s+your\s+(?:tiktok\s+)?(?:verification|security|login|sign[- ]?up)?\s*code|为您的|是您的|验证码)"
+        rf"(?is)\b(\d{{{min_len},{max_len}}})\b[^\n]{{0,24}}?(?:is\s+your\s+(?:tiktok\s+)?(?:6[-\s]*digit|verification|security|login|sign[- ]?up)?\s*code|为您的|是你的|是您的|验证码)"
     )
     matches_b = [m.group(1) for m in kw_before.finditer(cleaned)]
     for length_pref in (6, 4, 5, 8, 7):
@@ -147,9 +148,9 @@ def extract_otp_code(
     if matches_b:
         return matches_b[0]
 
-    # 3) 邮件中带有明显验证语义时，兜底匹配独立 6 位数字
+    # 3) 邮件中带有明确验证码语义时（排除普通动态通知中的杂项 6 位数字），兜底匹配独立 6 位数字
     has_ctx = bool(
-        re.search(r"(?is)(tiktok|verify|verification|passcode|otp|验证|登录|注册)", cleaned)
+        re.search(r"(?is)(verification|verify|passcode|otp|6[-\s]*digit|验证码|校验码|动态码|确认码)", cleaned)
     )
     if has_ctx and min_len <= 6 <= max_len:
         six_digits = re.findall(r"(?<!\d)(\d{6})(?!\d)", cleaned)
@@ -437,7 +438,12 @@ def _scan_once_for_otp(
             })
 
         # 最新邮件优先检查
-        has_plus_alias = "+" in (target_email or "")
+        mailbox_email = str(cfg.get("email") or "").strip().lower()
+        target_clean = (target_email or "").strip().lower()
+        # 当使用 +别名 或 通配符域名别名（注册地址 != 收件箱本身）时，严格按 To/Delivered-To 匹配防串号
+        filter_by_recipient = bool(target_clean) and (
+            "+" in target_clean or (mailbox_email and target_clean != mailbox_email)
+        )
         for uid in reversed(candidate_uids[-20:]):
             typ, fetched = client.uid("FETCH", uid, "(RFC822)")
             if typ != "OK" or not fetched:
@@ -455,7 +461,7 @@ def _scan_once_for_otp(
             if existing_uids is None and after_ts and msg_ts and msg_ts < (after_ts - 90.0):
                 continue
 
-            if has_plus_alias and not _recipient_matches(msg, target_email):
+            if filter_by_recipient and not _recipient_matches(msg, target_clean):
                 continue
 
             subject = _decode_header_str(msg.get("Subject"))

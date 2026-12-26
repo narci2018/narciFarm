@@ -421,6 +421,7 @@ CREATE TABLE IF NOT EXISTS mail_configs (
   imap_host TEXT NOT NULL DEFAULT '',
   imap_port INTEGER NOT NULL DEFAULT 0,
   security TEXT NOT NULL DEFAULT 'auto',
+  alias_pattern TEXT NOT NULL DEFAULT '',
   pop3_host TEXT NOT NULL DEFAULT '',
   pop3_port INTEGER NOT NULL DEFAULT 110,
   status TEXT NOT NULL DEFAULT 'available',
@@ -457,9 +458,14 @@ CREATE INDEX IF NOT EXISTS idx_reg_tasks_status ON reg_tasks(status);
 """
 
 
+_active_db_dir: Path = Path(DB_PATH).resolve().parent
+
+
 def connect(db_path: Path = DB_PATH) -> None:
-    global _conn
+    global _conn, _active_db_dir
     with _lock:
+        _active_db_dir = Path(db_path).resolve().parent
+        _active_db_dir.mkdir(parents=True, exist_ok=True)
         _conn = sqlite3.connect(str(db_path), check_same_thread=False)
         _conn.row_factory = sqlite3.Row
         _conn.execute("PRAGMA journal_mode=WAL")
@@ -493,6 +499,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE distribution_tasks ADD COLUMN ab_variant_id INTEGER DEFAULT 0")
     if "content_snapshot" not in dt_cols:
         conn.execute("ALTER TABLE distribution_tasks ADD COLUMN content_snapshot TEXT DEFAULT ''")
+
+    mc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(mail_configs)").fetchall()}
+    if "alias_pattern" not in mc_cols:
+        conn.execute("ALTER TABLE mail_configs ADD COLUMN alias_pattern TEXT NOT NULL DEFAULT ''")
 
 
 def _now() -> str:
@@ -2034,6 +2044,7 @@ def create_mail_config(
     imap_host: str = "",
     imap_port: int = 0,
     security: str = "auto",
+    alias_pattern: str = "",
     pop3_host: str = "",
     pop3_port: int = 110,
     status: str = "available",
@@ -2044,8 +2055,8 @@ def create_mail_config(
         sec = "auto"
     execute(
         """INSERT INTO mail_configs
-           (label, email, username, password, imap_host, imap_port, security, pop3_host, pop3_port, status, created_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+           (label, email, username, password, imap_host, imap_port, security, alias_pattern, pop3_host, pop3_port, status, created_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             (label or "").strip(),
             email.strip(),
@@ -2054,6 +2065,7 @@ def create_mail_config(
             (imap_host or "").strip(),
             int(imap_port or 0),
             sec,
+            (alias_pattern or "").strip(),
             (pop3_host or "").strip(),
             int(pop3_port or 110),
             status or "available",
@@ -2085,6 +2097,7 @@ def update_mail_config(mail_id: int, **fields) -> Optional[dict]:
         "imap_host",
         "imap_port",
         "security",
+        "alias_pattern",
         "pop3_host",
         "pop3_port",
         "status",
@@ -2217,6 +2230,73 @@ def update_reg_task(task_id: int, **fields) -> Optional[dict]:
 
 def delete_reg_task(task_id: int) -> None:
     execute("DELETE FROM reg_tasks WHERE id=?", (int(task_id),))
+
+
+def registered_emails_file() -> Path:
+    """已注册成功邮箱去重文件路径（跟随当前数据库目录，避免测试污染生产数据）."""
+    return _active_db_dir / "registered_emails.txt"
+
+
+def load_registered_emails() -> set[str]:
+    """加载所有历史已成功注册的邮箱地址（文件 + SQLite 双源去重）."""
+    seen: set[str] = set()
+    fpath = registered_emails_file()
+    if fpath.is_file():
+        with _lock:
+            for line in fpath.read_text(encoding="utf-8", errors="replace").splitlines():
+                raw = line.split("#", 1)[0].strip().lower()
+                if raw and "@" in raw:
+                    seen.add(raw)
+    if _conn is not None:
+        for r in query("SELECT DISTINCT LOWER(email) AS em FROM reg_tasks WHERE status='success'", ()):
+            em = (r.get("em") or "").strip()
+            if em and "@" in em:
+                seen.add(em)
+        for r in query("SELECT DISTINCT LOWER(username) AS em FROM accounts WHERE username LIKE '%@%'", ()):
+            em = (r.get("em") or "").strip()
+            if em and "@" in em:
+                seen.add(em)
+    return seen
+
+
+def append_registered_email(
+    email_addr: str,
+    *,
+    platform: str = "tiktok",
+    username: str = "",
+    target: str = "",
+) -> Path:
+    """将成功注册的邮箱持久化写入 registered_emails.txt，防止重复注册."""
+    clean = (email_addr or "").strip()
+    fpath = registered_emails_file()
+    fpath.parent.mkdir(parents=True, exist_ok=True)
+    existing = load_registered_emails()
+    if clean and clean.lower() not in existing:
+        ts_str = time.strftime("%Y-%m-%d %H:%M:%S")
+        line = f"{clean}  # platform={platform} username={username} target={target} at={ts_str}\n"
+        with _lock:
+            with open(fpath, "a", encoding="utf-8") as f:
+                f.write(line)
+    return fpath
+
+
+def list_registered_email_entries() -> list[dict]:
+    """读取去重文件中记录的已注册邮箱列表."""
+    fpath = registered_emails_file()
+    if not fpath.is_file():
+        return []
+    out: list[dict] = []
+    with _lock:
+        for line in fpath.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            addr_part, _, comment = s.partition("#")
+            addr = addr_part.strip()
+            if addr and "@" in addr:
+                out.append({"email": addr, "meta": comment.strip()})
+    out.reverse()
+    return out
 
 
 

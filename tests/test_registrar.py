@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import narci.main as nm
-from narci import adb, db, human_input, mail_client, registrar, risk_control
+from narci import adb, db, human_input, mail_client, registrar, risk_control, web_registrar
 
 
 @pytest.fixture()
@@ -428,3 +428,306 @@ def test_reg_rest_api_and_password_masking(isolated_db, monkeypatch):
 
         assert tc.delete(f"/api/reg/tasks/{tid}", headers=headers).status_code == 200
         assert tc.delete(f"/api/reg/mail_accounts/{mid}", headers=headers).status_code == 200
+
+
+# ========== 6. 通配符域名别名、文件去重与 PC 浏览器 www.tiktok.com 注册 ==========
+
+def test_wildcard_alias_file_dedupe_and_otp_precision(isolated_db, monkeypatch):
+    # 1) 验证已注册邮箱持久化文件写入与去重加载
+    fpath = db.append_registered_email("taken.user@tk168.example.com", platform="tiktok", username="u1", target="web:1")
+    assert fpath.is_file()
+    assert "taken.user@tk168.example.com" in db.load_registered_emails()
+    entries = db.list_registered_email_entries()
+    assert any(e["email"] == "taken.user@tk168.example.com" for e in entries)
+
+    # 2) 生成 *@tk168.example.com 规则邮箱且跳过已注册地址
+    cfg = {"id": 1, "email": "catchall@example.com", "alias_pattern": "*@tk168.example.com"}
+    gen = registrar.generate_alias_email(cfg, used_emails={"taken.user@tk168.example.com"})
+    assert gen.endswith("@tk168.example.com")
+    assert "*" not in gen
+    assert gen.lower() != "taken.user@tk168.example.com"
+
+    # 3) OTP 防误提取（拒绝通知邮件中的杂项数字与 @username332816）
+    assert mail_client.extract_otp_code(
+        "481374 是你的 6 位验证码",
+        "你好nova332816，你的 6 位验证码是： 481374",
+    ) == "481374"
+    assert mail_client.extract_otp_code(
+        "Itati Lopez posted: Clocked in",
+        "flashback, you recently engaged with them. Ref 048583",
+    ) is None
+    assert mail_client.extract_otp_code(
+        "Alerta de seguridad: Número de teléfono eliminado",
+        "¡Hola! Hemos detectado que se ha eliminado tu número de tu cuenta @nova332816.",
+    ) is None
+
+    # 4) Catch-all 收件箱按 To 精确过滤发往指定通配符别名的验证码
+    msg_other = EmailMessage()
+    msg_other["Subject"] = "999111 is your 6-digit code"
+    msg_other["From"] = "TikTok <register@account.tiktok.com>"
+    msg_other["To"] = "someone.else@tk168.example.com"
+    msg_other["Delivered-To"] = "catchall@example.com"
+    msg_other.set_content("Your 6-digit code is: 999111")
+
+    msg_mine = EmailMessage()
+    msg_mine["Subject"] = "612945 是你的 6 位验证码"
+    msg_mine["From"] = "TikTok <register@account.tiktok.com>"
+    msg_mine["To"] = "alex.clark.ab123@tk168.example.com"
+    msg_mine["Delivered-To"] = "catchall@example.com"
+    msg_mine.set_content("你的 6 位验证码是：612945")
+
+    raw_map = {"201": msg_other.as_bytes(), "202": msg_mine.as_bytes()}
+
+    class FakeCatchAllImap:
+        def select(self, box, readonly=True):
+            return "OK", [b"2"]
+
+        def uid(self, cmd, *args):
+            if cmd == "SEARCH":
+                return "OK", [b"201 202"]
+            if cmd == "FETCH":
+                return "OK", [(b"1 (RFC822)", raw_map[str(args[0])])]
+            return "NO", []
+
+        def close(self):
+            pass
+
+        def logout(self):
+            pass
+
+    monkeypatch.setattr(mail_client, "connect_imap", lambda c, timeout=15.0: (FakeCatchAllImap(), "imap_plain"))
+    hit = mail_client._scan_once_for_otp(
+        {"email": "catchall@example.com", "password": "pw"},
+        target_email="alex.clark.ab123@tk168.example.com",
+        existing_uids=set(),
+    )
+    assert hit is not None
+    assert hit["code"] == "612945"
+    assert hit["uid"] == "202"
+
+
+def test_web_registration_cdp_captcha_pause_and_resume_to_file(isolated_db, monkeypatch):
+    mc = db.create_mail_config(
+        "catchall@example.com",
+        "pw",
+        imap_host="mail.example.com",
+        security="plain",
+        alias_pattern="*@tk168.example.com",
+    )
+
+    assert web_registrar.classify_web_snapshot({"captcha_dom": True})["stage"] == "captcha"
+    assert web_registrar.classify_web_snapshot({"text": "Drag the slider to verify"})["stage"] == "captcha"
+    assert web_registrar.classify_web_snapshot({"has_email_input": True, "has_password_input": True})["stage"] == "signup_form"
+
+    snaps = [
+        {
+            "url": web_registrar.SIGNUP_EMAIL_URL, "text": "注册 你的生日是哪天",
+            "captcha_dom": False, "has_email_input": True, "email_val": "",
+            "has_password_input": True, "pwd_val_len": 0, "has_otp_input": True,
+            "otp_val": "", "has_username_input": False, "send_btn_disabled": False,
+            "send_btn_text": "发送验证码", "has_profile_avatar": False,
+        },
+        {
+            "url": web_registrar.SIGNUP_EMAIL_URL, "text": "注册 发送验证码",
+            "captcha_dom": False, "has_email_input": True, "email_val": "x@tk168.example.com",
+            "has_password_input": True, "pwd_val_len": 14, "has_otp_input": True,
+            "otp_val": "", "has_username_input": False, "send_btn_disabled": False,
+            "send_btn_text": "发送验证码", "has_profile_avatar": False,
+        },
+        # 点击发送验证码后弹出网页滑块验证
+        {
+            "url": web_registrar.SIGNUP_EMAIL_URL, "text": "拖动滑块完成安全验证",
+            "captcha_dom": True, "has_email_input": True, "email_val": "x@tk168.example.com",
+            "has_password_input": True, "pwd_val_len": 14, "has_otp_input": True,
+            "otp_val": "", "has_username_input": False, "send_btn_disabled": True,
+            "send_btn_text": "发送验证码", "has_profile_avatar": False,
+        },
+    ]
+    snap_idx = {"i": 0}
+    web_actions = []
+
+    class FakeCDP:
+        def __init__(self):
+            self.closed = False
+
+        async def bring_to_front(self):
+            web_actions.append("bring_to_front")
+
+        async def capture_screenshot(self, tid, tag):
+            return f"/captures/reg_web_{tid}_{tag}.png"
+
+        async def close(self):
+            self.closed = True
+            web_actions.append("close")
+
+    fake_cdp = FakeCDP()
+
+    async def fake_launch(url=web_registrar.SIGNUP_EMAIL_URL, headless=False):
+        web_actions.append(("launch", url))
+        return fake_cdp
+
+    async def fake_inspect(cdp):
+        idx = snap_idx["i"]
+        if idx < len(snaps) - 1:
+            snap_idx["i"] += 1
+        return snaps[min(idx, len(snaps) - 1)]
+
+    monkeypatch.setattr(web_registrar, "launch_browser_session", fake_launch)
+    monkeypatch.setattr(web_registrar, "wait_page_ready", lambda cdp, timeout=20.0: asyncio.sleep(0))
+    monkeypatch.setattr(web_registrar, "inspect_web_snapshot", fake_inspect)
+    monkeypatch.setattr(web_registrar, "_select_web_birthday", lambda cdp, b: asyncio.sleep(0, result=True))
+
+    async def fake_fill(cdp, sel, val):
+        web_actions.append(("fill", val))
+        return True
+
+    async def fake_click(cdp, sel):
+        web_actions.append(("click", sel))
+        return True
+
+    monkeypatch.setattr(web_registrar, "_fill_web_input", fake_fill)
+    monkeypatch.setattr(web_registrar, "_click_web_element", fake_click)
+    monkeypatch.setattr(human_input, "human_sleep", lambda sec, stop_event=None: asyncio.sleep(0))
+    monkeypatch.setattr(mail_client, "async_snapshot_uids", lambda cfg: asyncio.sleep(0, result={"10"}))
+
+    async def run_web():
+        res = await registrar.reg_manager.start_registration(
+            [],
+            target="web",
+            web_count=1,
+            mail_config_id=mc["id"],
+            mode="plus_alias",
+            headless=True,
+        )
+        assert len(res["started"]) == 1
+        tid = res["started"][0]["id"]
+        reg_email = res["started"][0]["email"]
+        assert reg_email.endswith("@tk168.example.com")
+        assert res["started"][0]["serial"].startswith("web:")
+
+        for _ in range(40):
+            row = db.get_reg_task(tid)
+            if row["status"] == "paused_captcha":
+                break
+            await asyncio.sleep(0.02)
+
+        paused = db.get_reg_task(tid)
+        assert paused["status"] == "paused_captcha"
+        assert fake_cdp.closed is False  # 暂停期间保持浏览器打开，绝不关闭
+        acts_before = len(web_actions)
+
+        # 仍在网页滑块阶段点继续 -> 拒绝继续
+        still = await registrar.reg_manager.resume_after_captcha(tid)
+        assert still["ok"] is False
+        assert still["reason"] == "still_captcha"
+        assert len([a for a in web_actions[acts_before:] if isinstance(a, tuple)]) == 0
+
+        # 人工过验证后进入收码回填 -> 用户名 -> 登录成功
+        snaps.clear()
+        snap_idx["i"] = 0
+        snaps.extend([
+            {
+                "url": web_registrar.SIGNUP_EMAIL_URL, "text": "注册 55s",
+                "captcha_dom": False, "has_email_input": True, "email_val": reg_email,
+                "has_password_input": True, "pwd_val_len": 14, "has_otp_input": True,
+                "otp_val": "", "has_username_input": False, "send_btn_disabled": True,
+                "send_btn_text": "55s", "has_profile_avatar": False,
+            },
+            {
+                "url": web_registrar.SIGNUP_EMAIL_URL, "text": "注册 55s",
+                "captcha_dom": False, "has_email_input": True, "email_val": reg_email,
+                "has_password_input": True, "pwd_val_len": 14, "has_otp_input": True,
+                "otp_val": "", "has_username_input": False, "send_btn_disabled": True,
+                "send_btn_text": "55s", "has_profile_avatar": False,
+            },
+            {
+                "url": web_registrar.SIGNUP_EMAIL_URL, "text": "注册 55s",
+                "captcha_dom": False, "has_email_input": True, "email_val": reg_email,
+                "has_password_input": True, "pwd_val_len": 14, "has_otp_input": True,
+                "otp_val": "", "has_username_input": False, "send_btn_disabled": True,
+                "send_btn_text": "55s", "has_profile_avatar": False,
+            },
+            {
+                "url": web_registrar.SIGNUP_EMAIL_URL, "text": "注册 52s",
+                "captcha_dom": False, "has_email_input": True, "email_val": reg_email,
+                "has_password_input": True, "pwd_val_len": 14, "has_otp_input": True,
+                "otp_val": "", "has_username_input": False, "send_btn_disabled": True,
+                "send_btn_text": "52s", "has_profile_avatar": False,
+            },
+            {
+                "url": "https://www.tiktok.com/foryou", "text": "For You",
+                "captcha_dom": False, "has_email_input": False, "email_val": "",
+                "has_password_input": False, "pwd_val_len": 0, "has_otp_input": False,
+                "otp_val": "", "has_username_input": False, "send_btn_disabled": True,
+                "send_btn_text": "", "has_profile_avatar": True,
+            },
+        ])
+
+        monkeypatch.setattr(
+            mail_client,
+            "poll_verification_code",
+            lambda *a, **kw: asyncio.sleep(0, result={"code": "773311", "protocol": "imap_plain", "uid": "11"}),
+        )
+
+        ok_res = await registrar.reg_manager.resume_after_captcha(tid)
+        assert ok_res["ok"] is True
+
+        for _ in range(50):
+            row = db.get_reg_task(tid)
+            if row["status"] == "success":
+                break
+            await asyncio.sleep(0.02)
+
+        done = db.get_reg_task(tid)
+        assert done["status"] == "success"
+        assert done["otp_code"] == "773311"
+        assert fake_cdp.closed is True
+        assert reg_email.lower() in db.load_registered_emails()
+        assert db.get_account(int(done["account_id"]))["username"] == reg_email
+
+    asyncio.run(run_web())
+
+
+def test_reg_api_web_mode_and_registered_archive(isolated_db, monkeypatch):
+    async def fake_web_worker(task_id, stop_ev, resume_mode=False, headless=False):
+        db.update_reg_task(task_id, status="waiting_otp", detail="mock web")
+        await stop_ev.wait()
+
+    monkeypatch.setattr(registrar.reg_manager, "_run_web_worker", fake_web_worker)
+
+    with TestClient(nm.app) as tc:
+        r_login = tc.post("/api/login", json={"username": "admin", "password": "admin"})
+        headers = {"Authorization": "Bearer " + r_login.json()["token"]}
+
+        r_mail = tc.post("/api/reg/mail_accounts", headers=headers, json={
+            "label": "通配收码邮箱",
+            "email": "catch@example.com",
+            "password": "SecretPassword1",
+            "imap_host": "mail.example.com",
+            "alias_pattern": "*@tk168.example.com",
+        })
+        assert r_mail.status_code == 200
+        mid = r_mail.json()["item"]["id"]
+        assert r_mail.json()["item"]["alias_pattern"] == "*@tk168.example.com"
+
+        r_start = tc.post("/api/reg/start", headers=headers, json={
+            "target": "web",
+            "web_count": 2,
+            "mode": "plus_alias",
+            "mail_config_id": mid,
+        })
+        assert r_start.status_code == 200
+        started = r_start.json()["started"]
+        assert len(started) == 2
+        assert started[0]["email"] != started[1]["email"]
+        assert all(s["email"].endswith("@tk168.example.com") for s in started)
+
+        for s in started:
+            tc.delete(f"/api/reg/tasks/{s['id']}", headers=headers)
+
+        db.append_registered_email("archived.one@tk168.example.com", platform="tiktok", username="u_arch")
+        r_arch = tc.get("/api/reg/registered_emails", headers=headers)
+        assert r_arch.status_code == 200
+        assert r_arch.json()["count"] >= 1
+        assert any(it["email"] == "archived.one@tk168.example.com" for it in r_arch.json()["items"])
+        tc.delete(f"/api/reg/mail_accounts/{mid}", headers=headers)

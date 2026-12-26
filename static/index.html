@@ -954,12 +954,18 @@
         <div class="reg-launch-bar">
           <div class="reg-launch-fields">
             <span class="wu-pill accent mono">TikTok 邮箱注册</span>
+            <select id="reg-target" title="执行终端">
+              <option value="mobile">手机群控 App</option>
+              <option value="web">PC 浏览器 (www.tiktok.com)</option>
+            </select>
+            <input id="reg-web-count" type="number" value="1" min="1" max="5" title="PC 浏览器注册数量" class="hidden" style="max-width:84px">
             <select id="reg-mode" title="邮箱分配策略">
+              <option value="plus_alias">单邮箱 +别名/通配规则</option>
               <option value="single">单邮箱注册</option>
               <option value="pool">邮箱池轮询未用</option>
-              <option value="plus_alias">单邮箱 +别名分流</option>
             </select>
             <select id="reg-mail-select" title="选择收信邮箱"></select>
+            <input id="reg-alias-pattern" placeholder="别名规则 如 *@tk168.toceansoft.com (留空按邮箱配置)">
             <input id="reg-birthday" placeholder="生日 YYYY-MM-DD (留空随机成年)">
             <input id="reg-username" placeholder="用户名 (留空自动生成)">
             <input id="reg-password" placeholder="登录密码 (留空随机14位强密码)">
@@ -978,8 +984,8 @@
           <input type="hidden" id="reg-mail-id">
           <div class="reg-mail-form">
             <div class="reg-form-pair">
-              <label>备注标签<input id="reg-mail-label" placeholder="如：主力邮箱池"></label>
-              <label>邮箱地址<input id="reg-mail-email" placeholder="user@example.com"></label>
+              <label>备注标签<input id="reg-mail-label" placeholder="如：TikTok 收码汇总邮箱"></label>
+              <label>收信邮箱地址<input id="reg-mail-email" placeholder="如 tiktok@toceansoft.com"></label>
             </div>
             <div class="reg-form-pair">
               <label>登录密码 / 授权码<input id="reg-mail-password" type="password" placeholder="邮箱登录密码 / 授权码"></label>
@@ -994,7 +1000,7 @@
               </label>
             </div>
             <div class="reg-form-triple">
-              <label>IMAP 服务器<input id="reg-mail-host" placeholder="留空按 mail.域名 推断"></label>
+              <label>IMAP 服务器<input id="reg-mail-host" placeholder="如 mail.toceansoft.com"></label>
               <label>端口 (0=自动)<input id="reg-mail-port" type="number" value="0" min="0" max="65535"></label>
               <label>状态
                 <select id="reg-mail-status">
@@ -1003,6 +1009,9 @@
                   <option value="disabled">停用</option>
                 </select>
               </label>
+            </div>
+            <div class="reg-form-pair">
+              <label style="grid-column:span 2">通配别名规则 (可选)<input id="reg-mail-alias" placeholder="如 *@tk168.toceansoft.com（留空默认使用 +别名分流）"></label>
             </div>
             <div class="form-row" style="margin-top:8px;justify-content:flex-start;gap:8px">
               <button type="button" class="btn small" id="reg-mail-test-btn">测试收信连通性</button>
@@ -1021,6 +1030,12 @@
               </table>
             </div>
           </div>
+
+          <div class="wu-subpanel">
+            <h4>已注册去重档案 <span class="hint mono" id="reg-archive-count">0 个</span></h4>
+            <div class="hint mono" id="reg-archive-path" style="margin-bottom:6px;word-break:break-all"></div>
+            <div id="reg-archive-list" class="hint mono" style="max-height:140px;overflow-y:auto;line-height:1.5"></div>
+          </div>
         </div>
 
         <div class="pane-card reg-tasks-col">
@@ -1028,7 +1043,7 @@
           <div id="reg-captcha-banner" class="reg-captcha-banner hidden">
             <div class="reg-captcha-head">
               <strong>人机验证待人工完成</strong>
-              <span class="hint">系统已严格暂停滑块/图形验证点击，请点击「投屏过验证」手动完成后，再点击「已过验证，继续」校验跳转。</span>
+              <span class="hint">系统已严格暂停滑块/图形验证点击，请点击「投屏过验证 / 前置浏览器过验证」手动完成后，再点击「已过验证，继续」校验跳转。</span>
             </div>
             <div id="reg-captcha-summary" class="reg-captcha-list"></div>
           </div>

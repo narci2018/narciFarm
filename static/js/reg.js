@@ -1,5 +1,5 @@
 /* TikTok 账号自动注册与人工过验证接管前端模块（RegUI）
- * 严格遵循 Stitch Design System：无 Emoji、tabular-nums、深浅双主题变量对齐。
+ * 支持手机群控 App + PC 浏览器 (www.tiktok.com) 双通道、通配符别名规则及去重档案。
  */
 (function () {
   'use strict';
@@ -17,6 +17,7 @@
 
   let _mailList = [];
   let _tasks = [];
+  let _archive = { file_path: '', count: 0, items: [] };
   let _timer = null;
   let _bound = false;
   let _revealedPwd = {};
@@ -72,13 +73,29 @@
     return idx >= 0 ? s.slice(idx) : '/captures/' + encodeURIComponent(s.split('/').pop());
   }
 
+  function isWebSerial(serial) {
+    return String(serial || '').startsWith('web:');
+  }
+
   function syncTargetHint() {
-    const el = $('reg-selected-hint');
-    if (!el) return;
+    const target = ($('reg-target') || {}).value || 'mobile';
+    const cntInp = $('reg-web-count');
+    const startBtn = $('reg-start-btn');
+    const hintEl = $('reg-selected-hint');
+    if (cntInp) cntInp.classList.toggle('hidden', target !== 'web');
+    if (startBtn) {
+      startBtn.textContent = target === 'web' ? '启动 PC 浏览器注册 (www.tiktok.com)' : '启动选中设备注册';
+    }
+    if (!hintEl) return;
+    if (target === 'web') {
+      const cnt = Math.max(1, Math.min(5, Number((cntInp && cntInp.value) || 1)));
+      hintEl.textContent = `将使用本机 Chrome 打开 www.tiktok.com 依次/并发启动 ${cnt} 个注册窗口`;
+      return;
+    }
     const serials = getSelectedSerials();
-    el.textContent = serials.length
+    hintEl.textContent = serials.length
       ? `已选 ${serials.length} 台设备: ${serials.slice(0, 3).join(', ')}${serials.length > 3 ? ' ...' : ''}`
-      : '请先在左侧设备栏勾选至少 1 台在线设备';
+      : '请先在左侧设备栏勾选至少 1 台在线设备（或切换为 PC 浏览器模式）';
   }
 
   function renderKPIs() {
@@ -98,16 +115,21 @@
       banner.classList.toggle('hidden', pausedTasks.length === 0);
       const listEl = $('reg-captcha-summary');
       if (listEl && pausedTasks.length > 0) {
-        listEl.innerHTML = pausedTasks.map((t) => `
-          <div class="reg-captcha-item">
-            <span class="mono" style="font-weight:600">${safeEsc(t.serial)}</span>
-            <span class="hint">${safeEsc(t.detail || '等待手动处理')}</span>
-            <div class="reg-inline-actions">
-              <button type="button" class="btn small" data-reg-act="mirror" data-serial="${safeEsc(t.serial)}">投屏过验证</button>
-              <button type="button" class="btn small primary" data-reg-act="resume" data-id="${t.id}">已过验证，继续</button>
+        listEl.innerHTML = pausedTasks.map((t) => {
+          const openBtn = isWebSerial(t.serial)
+            ? `<button type="button" class="btn small" data-reg-act="focus" data-id="${t.id}">前置浏览器过验证</button>`
+            : `<button type="button" class="btn small" data-reg-act="mirror" data-serial="${safeEsc(t.serial)}">投屏过验证</button>`;
+          return `
+            <div class="reg-captcha-item">
+              <span class="mono" style="font-weight:600">${safeEsc(t.serial)}</span>
+              <span class="hint">${safeEsc(t.detail || '等待手动处理')}</span>
+              <div class="reg-inline-actions">
+                ${openBtn}
+                <button type="button" class="btn small primary" data-reg-act="resume" data-id="${t.id}">已过验证，继续</button>
+              </div>
             </div>
-          </div>
-        `).join('');
+          `;
+        }).join('');
       }
     }
   }
@@ -116,14 +138,15 @@
     const sel = $('reg-mail-select');
     if (!sel) return;
     const prev = sel.value;
-    const mode = ($('reg-mode') || {}).value || 'single';
+    const mode = ($('reg-mode') || {}).value || 'plus_alias';
     const headOpt = mode === 'pool'
       ? '<option value="">-- 自动按序分配未用邮箱 --</option>'
       : '<option value="">-- 选择默认可用邮箱 --</option>';
     sel.innerHTML = headOpt + _mailList.map((m) => {
       const tag = m.status === 'used' ? ' [已用]' : '';
+      const aliasTag = m.alias_pattern ? ` [${m.alias_pattern}]` : '';
       const lbl = m.label ? `${m.label} · ${m.email}` : m.email;
-      return `<option value="${m.id}">${safeEsc(lbl + tag)}</option>`;
+      return `<option value="${m.id}">${safeEsc(lbl + aliasTag + tag)}</option>`;
     }).join('');
     if (prev && _mailList.some((m) => String(m.id) === prev)) {
       sel.value = prev;
@@ -141,12 +164,13 @@
       const stCls = m.status === 'available' ? 'ok' : (m.status === 'used' ? 'warn' : '');
       const stLbl = m.status === 'available' ? '可用' : (m.status === 'used' ? '已用' : '停用');
       const proto = m.last_protocol ? `<span class="wu-pill">${safeEsc(m.last_protocol)}</span>` : '<span class="hint">未测试</span>';
+      const aliasNote = m.alias_pattern ? `<div class="hint mono">规则: ${safeEsc(m.alias_pattern)}</div>` : '';
       const errNote = m.last_error ? `<div class="hint" style="color:var(--bad);margin-top:2px">${safeEsc(m.last_error.slice(0, 80))}</div>` : '';
       return `<tr>
         <td>
           <div style="font-weight:600" class="mono">${safeEsc(m.email)}</div>
           <div class="hint">${safeEsc(m.label || m.imap_host || '自动推断主机')} · 协议: ${safeEsc(m.security || 'auto')} ${proto}</div>
-          ${errNote}
+          ${aliasNote}${errNote}
         </td>
         <td><span class="wu-pill ${stCls}">${stLbl}</span></td>
         <td class="mono">${Number(m.used_count || 0)}</td>
@@ -161,11 +185,28 @@
     }).join('');
   }
 
+  function renderArchive() {
+    if ($('reg-archive-count')) $('reg-archive-count').textContent = `${Number(_archive.count || 0)} 个`;
+    if ($('reg-archive-path')) {
+      $('reg-archive-path').textContent = _archive.file_path ? `去重文件路径: ${_archive.file_path}` : '';
+    }
+    const listEl = $('reg-archive-list');
+    if (!listEl) return;
+    const items = _archive.items || [];
+    if (!items.length) {
+      listEl.innerHTML = '<div class="hint">暂无成功注册存档记录（成功后自动写入去重文件，下次不会重复使用）。</div>';
+      return;
+    }
+    listEl.innerHTML = items.slice(0, 30).map((it) => (
+      `<div>${safeEsc(it.email)} <span style="opacity:0.65">${safeEsc(it.meta || '')}</span></div>`
+    )).join('');
+  }
+
   function renderTasksTable() {
     const tbody = document.querySelector('#reg-tasks-table tbody');
     if (!tbody) return;
     if (!_tasks.length) {
-      tbody.innerHTML = '<tr><td colspan="5" class="hint">暂无注册任务，在左侧选择邮箱与设备后点击「启动选中设备注册」。</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="5" class="hint">暂无注册任务，配置收信邮箱并选择手机设备或 PC 浏览器后点击启动。</td></tr>';
       return;
     }
     tbody.innerHTML = _tasks.map((t) => {
@@ -178,15 +219,24 @@
       const accLink = t.account_id
         ? `<span class="wu-pill ok mono">账号 #${t.account_id}</span>`
         : '';
+      const web = isWebSerial(t.serial);
 
       const ops = [];
       if (paused) {
-        ops.push(`<button type="button" class="btn small" data-reg-act="mirror" data-serial="${safeEsc(t.serial)}">投屏过验证</button>`);
+        if (web) {
+          ops.push(`<button type="button" class="btn small" data-reg-act="focus" data-id="${t.id}">前置浏览器过验证</button>`);
+        } else {
+          ops.push(`<button type="button" class="btn small" data-reg-act="mirror" data-serial="${safeEsc(t.serial)}">投屏过验证</button>`);
+        }
         ops.push(`<button type="button" class="btn small primary" data-reg-act="resume" data-id="${t.id}">已过验证，继续</button>`);
       } else if (active) {
-        ops.push(`<button type="button" class="btn small" data-reg-act="mirror" data-serial="${safeEsc(t.serial)}">实时投屏</button>`);
+        if (web) {
+          ops.push(`<button type="button" class="btn small" data-reg-act="focus" data-id="${t.id}">前置浏览</button>`);
+        } else {
+          ops.push(`<button type="button" class="btn small" data-reg-act="mirror" data-serial="${safeEsc(t.serial)}">实时投屏</button>`);
+        }
         ops.push(`<button type="button" class="btn small warn" data-reg-act="stop" data-id="${t.id}">停止</button>`);
-      } else {
+      } else if (!web) {
         ops.push(`<button type="button" class="btn small" data-reg-act="mirror" data-serial="${safeEsc(t.serial)}">投屏</button>`);
       }
       ops.push(`<button type="button" class="btn small danger" data-reg-act="del" data-id="${t.id}">删除</button>`);
@@ -194,7 +244,7 @@
       return `<tr class="${paused ? 'wu-risk-row' : ''}">
         <td>
           <div class="mono" style="font-weight:600">${safeEsc(t.serial)}</div>
-          <div class="hint mono">${safeEsc(t.platform || 'tiktok').toUpperCase()} · ${safeEsc(t.mode || 'single')}</div>
+          <div class="hint mono">${web ? 'PC-WEB' : 'MOBILE'} · ${safeEsc(t.platform || 'tiktok').toUpperCase()} · ${safeEsc(t.mode || 'single')}</div>
           <div class="hint mono">${fmtTs(t.updated_at || t.created_at)}</div>
         </td>
         <td>
@@ -222,15 +272,18 @@
   async function loadAll() {
     syncTargetHint();
     try {
-      const [mails, tasks] = await Promise.all([
+      const [mails, tasks, archive] = await Promise.all([
         API.get('/api/reg/mail_accounts'),
         API.get('/api/reg/tasks?limit=100'),
+        API.get('/api/reg/registered_emails').catch(() => ({ file_path: '', count: 0, items: [] })),
       ]);
       _mailList = (mails && mails.items) || [];
       _tasks = (tasks && tasks.items) || [];
+      _archive = archive || { file_path: '', count: 0, items: [] };
       renderKPIs();
       renderMailSelect();
       renderMailTable();
+      renderArchive();
       renderTasksTable();
     } catch (err) {
       /* 静默轮询异常 */
@@ -246,6 +299,7 @@
       imap_host: (($('reg-mail-host') || {}).value || '').trim(),
       imap_port: Number(($('reg-mail-port') || {}).value || 0),
       security: ($('reg-mail-security') || {}).value || 'auto',
+      alias_pattern: (($('reg-mail-alias') || {}).value || '').trim(),
       status: ($('reg-mail-status') || {}).value || 'available',
     };
   }
@@ -261,6 +315,7 @@
     if ($('reg-mail-host')) $('reg-mail-host').value = item ? (item.imap_host || '') : '';
     if ($('reg-mail-port')) $('reg-mail-port').value = item ? String(item.imap_port || 0) : '0';
     if ($('reg-mail-security')) $('reg-mail-security').value = item ? (item.security || 'auto') : 'auto';
+    if ($('reg-mail-alias')) $('reg-mail-alias').value = item ? (item.alias_pattern || '') : '';
     if ($('reg-mail-status')) $('reg-mail-status').value = item ? (item.status || 'available') : 'available';
   }
 
@@ -316,14 +371,18 @@
   }
 
   async function startRegistration() {
-    const serials = getSelectedSerials();
-    if (!serials.length) {
-      return notify('请先在左侧设备栏勾选至少 1 台在线设备', 'warn');
+    const target = ($('reg-target') || {}).value || 'mobile';
+    const serials = target === 'web' ? [] : getSelectedSerials();
+    if (target !== 'web' && !serials.length) {
+      return notify('手机端注册请先在左侧设备栏勾选至少 1 台在线设备（或切换为 PC 浏览器模式）', 'warn');
     }
     const mailVal = ($('reg-mail-select') || {}).value || '';
-    const mode = ($('reg-mode') || {}).value || 'single';
+    const mode = ($('reg-mode') || {}).value || 'plus_alias';
     const payload = {
       serials,
+      target,
+      web_count: Number(($('reg-web-count') || {}).value || 1),
+      alias_pattern: (($('reg-alias-pattern') || {}).value || '').trim(),
       platform: 'tiktok',
       mode,
       mail_config_id: mailVal ? Number(mailVal) : null,
@@ -336,7 +395,7 @@
       const okCnt = (res.started || []).length;
       const skipCnt = (res.skipped || []).length;
       if (okCnt > 0) {
-        notify(`已启动 ${okCnt} 台设备注册任务${skipCnt ? `（跳过 ${skipCnt} 台）` : ''}`, 'ok');
+        notify(`已启动 ${okCnt} 个注册任务${skipCnt ? `（跳过 ${skipCnt} 项）` : ''}`, 'ok');
       } else {
         const reason = (res.skipped && res.skipped[0] && res.skipped[0].reason) || res.reason || '未启动';
         notify(`未启动任务: ${reason}`, 'warn');
@@ -357,6 +416,8 @@
     if ($('reg-start-btn')) $('reg-start-btn').onclick = startRegistration;
     if ($('reg-refresh-btn')) $('reg-refresh-btn').onclick = loadAll;
     if ($('reg-mode')) $('reg-mode').onchange = renderMailSelect;
+    if ($('reg-target')) $('reg-target').onchange = syncTargetHint;
+    if ($('reg-web-count')) $('reg-web-count').onchange = syncTargetHint;
 
     const mailTbl = $('reg-mail-table');
     if (mailTbl) {
@@ -391,6 +452,16 @@
         openMirror(serial);
         return;
       }
+      if (act === 'focus') {
+        try {
+          await API.post(`/api/reg/tasks/${id}/focus`, {});
+          notify('已将目标 Chrome 窗口前置，请在浏览器中完成人工验证', 'ok');
+          await loadAll();
+        } catch (err) {
+          notify(`前置浏览器失败: ${err.message || err}`, 'error');
+        }
+        return;
+      }
       if (act === 'toggle-pwd') {
         _revealedPwd[id] = !_revealedPwd[id];
         renderTasksTable();
@@ -410,7 +481,7 @@
           if (r && r.ok) {
             notify(`已校验通过，恢复自动化 (${r.stage || ''})`, 'ok');
           } else {
-            notify((r && r.task && r.task.detail) || '验证未完成或已过期，请检查投屏后处理', 'warn');
+            notify((r && r.task && r.task.detail) || '验证未完成或已过期，请检查页面后处理', 'warn');
           }
         } else if (act === 'stop') {
           await API.post(`/api/reg/tasks/${id}/stop`, {});

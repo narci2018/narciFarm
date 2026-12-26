@@ -3758,6 +3758,7 @@ async def api_save_mail_account(body: dict, _=Depends(_auth.require_user)):
             "imap_host": str(data.get("imap_host") or "").strip(),
             "imap_port": int(data.get("imap_port") or 0),
             "security": str(data.get("security") or "auto").strip().lower(),
+            "alias_pattern": str(data.get("alias_pattern") or "").strip(),
             "pop3_host": str(data.get("pop3_host") or "").strip(),
             "pop3_port": int(data.get("pop3_port") or 110),
             "status": str(data.get("status") or existing.get("status") or "available").strip(),
@@ -3778,6 +3779,7 @@ async def api_save_mail_account(body: dict, _=Depends(_auth.require_user)):
             imap_host=str(data.get("imap_host") or "").strip(),
             imap_port=int(data.get("imap_port") or 0),
             security=str(data.get("security") or "auto").strip().lower(),
+            alias_pattern=str(data.get("alias_pattern") or "").strip(),
             pop3_host=str(data.get("pop3_host") or "").strip(),
             pop3_port=int(data.get("pop3_port") or 110),
             status=str(data.get("status") or "available").strip(),
@@ -3840,20 +3842,43 @@ async def api_list_reg_tasks(
 @app.post("/api/reg/start")
 async def api_start_reg_tasks(body: dict, _=Depends(_auth.require_user)):
     data = dict(body or {})
+    target = str(data.get("target") or "mobile").strip().lower()
     serials = [str(s).strip() for s in (data.get("serials") or []) if str(s).strip()]
-    if not serials:
-        raise HTTPException(400, "请先在左侧勾选至少一台在线设备")
+    if target != "web" and not serials:
+        raise HTTPException(400, "手机端注册请先在左侧勾选至少一台在线设备（或切换为 PC 浏览器模式）")
     mail_id = data.get("mail_config_id")
     res = await registrar.reg_manager.start_registration(
         serials,
         platform=str(data.get("platform") or "tiktok").strip().lower(),
         mail_config_id=int(mail_id) if mail_id not in (None, "") else None,
         mode=str(data.get("mode") or "single").strip().lower(),
+        target=target,
+        web_count=int(data.get("web_count") or 1),
+        alias_pattern=str(data.get("alias_pattern") or ""),
         custom_password=str(data.get("custom_password") or ""),
         custom_username=str(data.get("custom_username") or ""),
         birthday=str(data.get("birthday") or ""),
     )
     return {"ok": True, **res}
+
+
+@app.post("/api/reg/tasks/{task_id}/focus")
+async def api_focus_reg_task(task_id: int, _=Depends(_auth.require_user)):
+    try:
+        return await registrar.reg_manager.focus_web_task(task_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/reg/registered_emails")
+async def api_list_registered_emails(_=Depends(_auth.require_user)):
+    fpath = db.registered_emails_file()
+    items = db.list_registered_email_entries()
+    return {
+        "file_path": str(fpath),
+        "count": len(db.load_registered_emails()),
+        "items": items[:100],
+    }
 
 
 @app.post("/api/reg/tasks/{task_id}/resume")

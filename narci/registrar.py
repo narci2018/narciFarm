@@ -20,7 +20,7 @@ import string
 import time
 from typing import Any, Optional
 
-from . import adb, db, human_input, mail_client, risk_control, warmup
+from . import adb, db, human_input, mail_client, risk_control, warmup, web_registrar
 from .config import CAPTURES_DIR
 from .events import bus
 from .ios_bridge import ios_hub
@@ -141,6 +141,58 @@ def derive_plus_alias(email_addr: str, tag: str = "") -> str:
         secrets.choice(string.ascii_lowercase + string.digits) for _ in range(5)
     )
     return f"{base_local}+{alias}@{domain}"
+
+
+_FIRST_NAMES = (
+    "alex", "emma", "liam", "olivia", "noah", "ava", "ethan", "mia",
+    "lucas", "chloe", "mason", "zoe", "logan", "lily", "jacob", "grace",
+    "owen", "nora", "caleb", "ruby", "dylan", "hana", "leo", "claire",
+)
+_LAST_NAMES = (
+    "clark", "miller", "walker", "wright", "turner", "baker", "adams", "nelson",
+    "carter", "parker", "evans", "collins", "cooper", "reed", "bailey", "brooks",
+)
+
+
+def generate_alias_email(
+    mail_cfg: dict[str, Any],
+    *,
+    alias_pattern_override: str = "",
+    used_emails: Optional[set[str]] = None,
+) -> str:
+    """按通配符规则（如 *@tk168.toceansoft.com）或 +别名生成不重复的合法注册邮箱."""
+    used = set(db.load_registered_emails())
+    if used_emails:
+        used.update(e.strip().lower() for e in used_emails if e)
+
+    rule = (alias_pattern_override or mail_cfg.get("alias_pattern") or "").strip()
+    base_email = str(mail_cfg.get("email") or "").strip()
+
+    if rule:
+        if "@" in rule:
+            prefix_tpl, domain = rule.split("@", 1)
+        else:
+            prefix_tpl, domain = "*", rule
+        domain = domain.strip().lstrip("@")
+        clean_tpl = re.sub(r"[^a-zA-Z0-9._-]", "", prefix_tpl.replace("*", ""))
+        for _ in range(80):
+            rand_tag = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(5))
+            if clean_tpl:
+                prefix = f"{clean_tpl}.{rand_tag}"
+            else:
+                fn = secrets.choice(_FIRST_NAMES)
+                ln = secrets.choice(_LAST_NAMES)
+                prefix = f"{fn}.{ln}.{rand_tag}"
+            cand = f"{prefix}@{domain}"
+            if cand.lower() not in used:
+                return cand
+        raise ValueError(f"无法从规则 {rule} 生成未使用的新邮箱地址")
+
+    for _ in range(80):
+        cand = derive_plus_alias(base_email)
+        if cand.lower() not in used:
+            return cand
+    raise ValueError("无法为该邮箱生成未使用的新 +别名地址")
 
 
 def _node_text(node: dict[str, Any]) -> str:
@@ -473,6 +525,7 @@ class RegManager:
         self._tasks: dict[int, asyncio.Task] = {}
         self._stop_events: dict[int, asyncio.Event] = {}
         self._mail_baselines: dict[int, set[str]] = {}
+        self._web_sessions: dict[int, web_registrar.CDPSession] = {}
         self._lock = asyncio.Lock()
 
     def is_task_running(self, task_id: int) -> bool:
@@ -501,14 +554,33 @@ class RegManager:
             t.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await asyncio.wait_for(t, timeout=3.0)
+        cdp = self._web_sessions.pop(tid, None)
+        if cdp is not None:
+            with contextlib.suppress(Exception):
+                await cdp.close()
         row = db.get_reg_task(tid)
         if row and row.get("status") not in ("success", "failed"):
             return db.update_reg_task(tid, status=status, detail=detail, finished_at=time.time())
         return row
 
     async def stop_all(self) -> None:
-        for tid in list(self._tasks.keys()):
+        for tid in list(set(self._tasks.keys()) | set(self._web_sessions.keys())):
             await self.stop_task(tid, status="stopped", detail="服务关闭，任务终止")
+
+    async def focus_web_task(self, task_id: int) -> dict[str, Any]:
+        """前置并刷新正在等待人工处理/验证的 PC 浏览器窗口."""
+        tid = int(task_id)
+        row = db.get_reg_task(tid)
+        if not row:
+            raise ValueError(f"注册任务不存在: id={tid}")
+        cdp = self._web_sessions.get(tid)
+        if cdp is None:
+            raise ValueError("该任务的浏览器会话已关闭或不是 PC 浏览器任务")
+        await cdp.bring_to_front()
+        shot = await cdp.capture_screenshot(tid, "focus")
+        if shot:
+            row = db.update_reg_task(tid, screenshot_path=shot) or row
+        return {"ok": True, "task": row}
 
     async def start_registration(
         self,
@@ -517,15 +589,30 @@ class RegManager:
         platform: str = "tiktok",
         mail_config_id: Optional[int] = None,
         mode: str = "single",
+        target: str = "mobile",
+        web_count: int = 1,
+        alias_pattern: str = "",
         custom_password: str = "",
         custom_username: str = "",
         birthday: str = "",
+        headless: bool = False,
     ) -> dict[str, Any]:
-        """为选定设备批量启动 TikTok 邮箱自动注册任务."""
-        if not serials:
-            return {"started": [], "skipped": [], "reason": "未选择目标设备"}
+        """为选定设备或 PC 浏览器批量启动 TikTok 邮箱自动注册任务."""
+        clean_target = (target or "mobile").strip().lower()
+        if clean_target not in ("mobile", "web"):
+            clean_target = "mobile"
 
-        online = {d["serial"] for d in await adb.list_devices() if d.get("state") == "device"}
+        if clean_target == "web":
+            cnt = max(1, min(5, int(web_count or 1)))
+            stamp = int(time.time()) % 100000
+            target_list = [f"web:tiktok.com#{stamp}_{i + 1}" for i in range(cnt)]
+            online = set(target_list)
+        else:
+            if not serials:
+                return {"started": [], "skipped": [], "reason": "未选择目标设备"}
+            target_list = list(serials)
+            online = {d["serial"] for d in await adb.list_devices() if d.get("state") == "device"}
+
         busy = self.active_serials()
         started: list[dict] = []
         skipped: list[dict] = []
@@ -535,7 +622,10 @@ class RegManager:
             clean_mode = "single"
 
         used_mail_ids: set[int] = set()
-        for serial in serials:
+        used_emails_batch: set[str] = set(db.load_registered_emails())
+        alias_override = (alias_pattern or "").strip()
+
+        for serial in target_list:
             if serial not in online:
                 skipped.append({"serial": serial, "reason": "offline"})
                 continue
@@ -561,10 +651,20 @@ class RegManager:
                 skipped.append({"serial": serial, "reason": "no_available_mailbox"})
                 continue
 
-            reg_email = mail_cfg["email"]
-            if clean_mode == "plus_alias":
-                reg_email = derive_plus_alias(reg_email)
+            effective_rule = alias_override or str(mail_cfg.get("alias_pattern") or "").strip()
+            if clean_mode == "plus_alias" or effective_rule:
+                reg_email = generate_alias_email(
+                    mail_cfg,
+                    alias_pattern_override=effective_rule,
+                    used_emails=used_emails_batch,
+                )
+            else:
+                reg_email = str(mail_cfg["email"]).strip()
+                if reg_email.lower() in used_emails_batch:
+                    skipped.append({"serial": serial, "reason": "email_already_registered"})
+                    continue
 
+            used_emails_batch.add(reg_email.lower())
             pwd = (custom_password or "").strip() or generate_strong_password()
             dob = (birthday or "").strip() or generate_adult_dob()
             uname = (custom_username or "").strip() or generate_username(reg_email.split("@", 1)[0])
@@ -580,18 +680,24 @@ class RegManager:
                 mode=clean_mode,
                 status="running",
                 step="init",
-                detail="初始化注册任务与邮箱快照",
+                detail="初始化注册任务与收件箱快照",
             )
-            self._spawn_worker(int(task_row["id"]), resume_mode=False)
+            self._spawn_worker(int(task_row["id"]), resume_mode=False, headless=headless)
             started.append(task_row)
             busy.add(serial)
 
         return {"started": started, "skipped": skipped}
 
-    def _spawn_worker(self, task_id: int, resume_mode: bool = False) -> None:
+    def _spawn_worker(self, task_id: int, resume_mode: bool = False, headless: bool = False) -> None:
         ev = asyncio.Event()
         self._stop_events[task_id] = ev
-        t = asyncio.create_task(self._run_worker(task_id, ev, resume_mode=resume_mode))
+        row = db.get_reg_task(int(task_id))
+        if row and str(row.get("serial") or "").startswith("web:"):
+            t = asyncio.create_task(
+                self._run_web_worker(task_id, ev, resume_mode=resume_mode, headless=headless)
+            )
+        else:
+            t = asyncio.create_task(self._run_worker(task_id, ev, resume_mode=resume_mode))
         self._tasks[task_id] = t
 
     async def resume_after_captcha(self, task_id: int) -> dict[str, Any]:
@@ -606,6 +712,47 @@ class RegManager:
             raise ValueError(f"当前状态 ({row.get('status')}) 不需要人工接管恢复")
 
         serial = row["serial"]
+        if str(serial).startswith("web:"):
+            cdp = self._web_sessions.get(tid)
+            if cdp is None:
+                raise ValueError("该 PC 浏览器会话已关闭，无法原窗口恢复，请重新发起注册")
+            snap = await web_registrar.inspect_web_snapshot(cdp)
+            stage_info = web_registrar.classify_web_snapshot(snap)
+            stage = stage_info.get("stage", "unknown")
+
+            if stage == "captcha":
+                await cdp.bring_to_front()
+                shot = await cdp.capture_screenshot(tid, "still_captcha")
+                updated = db.update_reg_task(
+                    tid,
+                    status="paused_captcha",
+                    step="captcha",
+                    detail=f"网页仍停留在人机验证（{stage_info.get('keyword', '验证')}），请先在 Chrome 窗口完成验证再点击继续",
+                    screenshot_path=shot or row.get("screenshot_path", ""),
+                )
+                bus.warn(f"[自动注册#{tid}] {serial} 网页仍处于人机验证，未继续执行")
+                return {"ok": False, "reason": "still_captcha", "task": updated}
+
+            if stage == "blocked_or_expired":
+                shot = await cdp.capture_screenshot(tid, "expired")
+                updated = db.update_reg_task(
+                    tid,
+                    status="paused_manual",
+                    step="expired",
+                    detail=f"验证已过期或受限（{stage_info.get('keyword', '')}），请手动处理后再试",
+                    screenshot_path=shot or row.get("screenshot_path", ""),
+                )
+                return {"ok": False, "reason": "expired_or_blocked", "task": updated}
+
+            updated = db.update_reg_task(
+                tid,
+                status="running",
+                step=f"resume_{stage}",
+                detail=f"确认网页验证已通过（当前阶段: {stage}），继续自动执行",
+            )
+            self._spawn_worker(tid, resume_mode=True)
+            return {"ok": True, "stage": stage, "task": updated}
+
         nodes = await _dump_nodes(serial)
         stage_info = detect_screen_stage(nodes)
         stage = stage_info.get("stage", "unknown")
@@ -680,12 +827,27 @@ class RegManager:
         )
         bus.warn(f"[自动注册#{task_id}] {serial} 转人工处理: {reason}")
 
-    async def _complete_registration(self, row: dict[str, Any]) -> dict[str, Any]:
+    async def _complete_registration(
+        self,
+        row: dict[str, Any],
+        *,
+        web_cdp: Optional[web_registrar.CDPSession] = None,
+    ) -> dict[str, Any]:
         tid = int(row["id"])
         serial = row["serial"]
         email_addr = row["email"]
         uname = row.get("username") or email_addr.split("@", 1)[0]
-        shot = await _capture_screen(serial, tid, "done")
+        if web_cdp is not None:
+            shot = await web_cdp.capture_screenshot(tid, "done")
+        else:
+            shot = await _capture_screen(serial, tid, "done")
+
+        reg_file = db.append_registered_email(
+            email_addr,
+            platform=str(row.get("platform") or "tiktok"),
+            username=uname,
+            target=serial,
+        )
 
         account = db.create_account(
             platform="TikTok",
@@ -705,11 +867,16 @@ class RegManager:
                     fields["status"] = "used"
                 db.update_mail_config(int(mail_id), **fields)
 
+        if web_cdp is not None:
+            self._web_sessions.pop(tid, None)
+            with contextlib.suppress(Exception):
+                await web_cdp.close()
+
         done_row = db.update_reg_task(
             tid,
             status="success",
             step="completed",
-            detail=f"注册成功并已绑定到账号 #{account['id']}（可在运营矩阵查看）",
+            detail=f"注册成功并已入库（账号 #{account['id']}，邮箱已存档至 {reg_file.name}）",
             account_id=int(account["id"]),
             screenshot_path=shot or row.get("screenshot_path", ""),
             finished_at=time.time(),
@@ -1304,6 +1471,289 @@ class RegManager:
         finally:
             self._tasks.pop(task_id, None)
             self._stop_events.pop(task_id, None)
+
+    async def _pause_web_captcha(
+        self,
+        task_id: int,
+        serial: str,
+        cdp: web_registrar.CDPSession,
+        keyword: str,
+    ) -> None:
+        await cdp.bring_to_front()
+        shot = await cdp.capture_screenshot(task_id, "captcha")
+        detail = f"网页触发人机验证（{keyword}），已严格暂停并保留 Chrome 窗口。请在浏览器中手动过验证后点「已过验证，继续」"
+        db.update_reg_task(
+            task_id,
+            status="paused_captcha",
+            step="captcha",
+            detail=detail,
+            screenshot_path=shot,
+        )
+        bus.warn(f"[自动注册#{task_id}] {serial} 网页触发人机验证暂停: {keyword}")
+        with contextlib.suppress(Exception):
+            await risk_control.notify_risk_webhook(serial, f"网页注册人机验证暂停: {keyword}", shot)
+
+    async def _run_web_worker(
+        self,
+        task_id: int,
+        stop_ev: asyncio.Event,
+        *,
+        resume_mode: bool = False,
+        headless: bool = False,
+    ) -> None:
+        cdp: Optional[web_registrar.CDPSession] = None
+        keep_session_open = False
+        try:
+            row = db.get_reg_task(task_id)
+            if not row:
+                return
+            serial = row["serial"]
+            mail_cfg = db.get_mail_config(int(row["mail_config_id"])) if row.get("mail_config_id") else None
+            if not mail_cfg:
+                db.update_reg_task(task_id, status="failed", step="init", detail="关联邮箱配置已删除", finished_at=time.time())
+                return
+
+            if task_id not in self._mail_baselines:
+                try:
+                    self._mail_baselines[task_id] = await mail_client.async_snapshot_uids(mail_cfg)
+                except Exception as exc:
+                    db.update_reg_task(
+                        task_id,
+                        status="failed",
+                        step="mail_check",
+                        detail=f"收信邮箱快照失败: {exc}",
+                        finished_at=time.time(),
+                    )
+                    return
+
+            cdp = self._web_sessions.get(task_id)
+            if cdp is None:
+                db.update_reg_task(task_id, step="launch_browser", detail="正在打开 Chrome 访问 www.tiktok.com 注册页")
+                cdp = await web_registrar.launch_browser_session(web_registrar.SIGNUP_EMAIL_URL, headless=headless)
+                self._web_sessions[task_id] = cdp
+                await web_registrar.wait_page_ready(cdp, timeout=25.0)
+            elif not resume_mode:
+                await cdp.bring_to_front()
+
+            code_sent = bool(row.get("otp_code"))
+            otp_filled = bool(row.get("otp_code"))
+            uname_attempts = 0
+            unknown_streak = 0
+
+            for _ in range(25):
+                if stop_ev.is_set():
+                    return
+                snap = await web_registrar.inspect_web_snapshot(cdp)
+                stage_info = web_registrar.classify_web_snapshot(snap)
+                stage = stage_info.get("stage", "unknown")
+
+                if stage == "captcha":
+                    keep_session_open = True
+                    await self._pause_web_captcha(task_id, serial, cdp, str(stage_info.get("keyword") or "安全验证"))
+                    return
+
+                if stage == "blocked_or_expired":
+                    keep_session_open = True
+                    shot = await cdp.capture_screenshot(task_id, "expired")
+                    db.update_reg_task(
+                        task_id,
+                        status="paused_manual",
+                        step="blocked",
+                        detail=f"网页提示受限或验证过期（{stage_info.get('keyword', '')}），请查看 Chrome 窗口手动处理",
+                        screenshot_path=shot,
+                    )
+                    return
+
+                if stage == "logged_in":
+                    row = db.get_reg_task(task_id) or row
+                    await self._complete_registration(row, web_cdp=cdp)
+                    return
+
+                if stage == "username_form":
+                    unknown_streak = 0
+                    if uname_attempts < 3:
+                        if uname_attempts == 0:
+                            target_uname = row.get("username") or generate_username(row["email"].split("@", 1)[0])
+                        else:
+                            target_uname = generate_username(row["email"].split("@", 1)[0])
+                            db.update_reg_task(task_id, username=target_uname)
+                            row["username"] = target_uname
+                        uname_attempts += 1
+                        db.update_reg_task(task_id, step="username_entry", detail=f"网页设置随机用户名 {target_uname}")
+                        await web_registrar._fill_web_input(
+                            cdp,
+                            'input[name="newContainer"], input[placeholder*="用户名"], input[placeholder*="username"], [data-e2e="new-username"] input',
+                            target_uname,
+                        )
+                        await asyncio.sleep(0.5)
+                        if not await web_registrar._click_web_element(cdp, 'button[type="submit"], button[data-e2e="signup-btn"]'):
+                            await cdp.eval_js(
+                                """(() => {
+                                  const btns = Array.from(document.querySelectorAll('button'));
+                                  const hit = btns.find(b => !b.disabled && /注册|Sign up|下一步|Next|跳过|Skip/i.test(b.innerText || ''));
+                                  if (hit) hit.click();
+                                })()"""
+                            )
+                        await human_input.human_sleep(2.5, stop_event=stop_ev)
+                        continue
+                    keep_session_open = True
+                    shot = await cdp.capture_screenshot(task_id, "username_failed")
+                    db.update_reg_task(
+                        task_id,
+                        status="paused_manual",
+                        step="username_failed",
+                        detail="网页用户名尝试 3 次未跳转，请在 Chrome 窗口确认状态后点击继续",
+                        screenshot_path=shot,
+                    )
+                    return
+
+                if stage in ("signup_form", "otp_only"):
+                    unknown_streak = 0
+                    if stage == "signup_form":
+                        db.update_reg_task(task_id, step="web_fill_form", detail=f"自动填写生日、{row['email']} 与强密码")
+                        await web_registrar._select_web_birthday(cdp, row.get("birthday") or generate_adult_dob())
+                        if snap.get("email_val") != row["email"]:
+                            await web_registrar._fill_web_input(
+                                cdp,
+                                'input[name="email"], input[placeholder*="电子邮箱"], input[placeholder*="邮箱"], input[placeholder*="Email"]',
+                                row["email"],
+                            )
+                        if int(snap.get("pwd_val_len") or 0) < len(row["password"]):
+                            await web_registrar._fill_web_input(
+                                cdp,
+                                'input[type="password"], input[placeholder*="密码"], input[placeholder*="Password"]',
+                                row["password"],
+                            )
+                        await asyncio.sleep(0.4)
+                        snap = await web_registrar.inspect_web_snapshot(cdp)
+                        if web_registrar.classify_web_snapshot(snap).get("stage") == "captcha":
+                            continue
+
+                        send_txt = str(snap.get("send_btn_text") or "").lower()
+                        is_counting_down = ("s" in send_txt and any(ch.isdigit() for ch in send_txt)) or ("重新发送" in send_txt) or ("resend" in send_txt)
+                        if not code_sent and not is_counting_down and not snap.get("send_btn_disabled"):
+                            db.update_reg_task(task_id, step="send_code", detail=f"点击发送验证码至 {row['email']}")
+                            await web_registrar._click_web_element(cdp, 'button[data-e2e="send-code-button"]')
+                            code_sent = True
+                            await human_input.human_sleep(2.5, stop_event=stop_ev)
+                            continue
+                        if is_counting_down:
+                            code_sent = True
+
+                    if code_sent and not otp_filled:
+                        db.update_reg_task(
+                            task_id,
+                            status="waiting_otp",
+                            step="waiting_otp",
+                            detail=f"正在从 {mail_cfg['email']} 轮询发往 {row['email']} 的验证码（最多 120s）",
+                        )
+                        baseline = self._mail_baselines.get(task_id)
+                        last_inbox = {"n": len(baseline or ())}
+
+                        def _on_web_otp_prog(st: dict[str, Any]) -> None:
+                            last_inbox["n"] = int(st.get("inbox_count") or 0)
+                            db.update_reg_task(
+                                task_id,
+                                status="waiting_otp",
+                                step="waiting_otp",
+                                detail=(
+                                    f"轮询 {mail_cfg['email']} 中 ({st.get('elapsed_sec', 0)}/{st.get('timeout_sec', 120)}s)："
+                                    f"匹配收件人 {row['email']}，收件箱共 {last_inbox['n']} 封"
+                                ),
+                            )
+
+                        hit = await mail_client.poll_verification_code(
+                            mail_cfg,
+                            target_email=row["email"],
+                            after_ts=float(row.get("started_at") or 0),
+                            existing_uids=baseline,
+                            timeout_sec=120.0,
+                            poll_interval=3.0,
+                            stop_event=stop_ev,
+                            on_progress=_on_web_otp_prog,
+                        )
+                        if stop_ev.is_set():
+                            return
+                        if not hit or not hit.get("code"):
+                            keep_session_open = True
+                            shot = await cdp.capture_screenshot(task_id, "otp_timeout")
+                            db.update_reg_task(
+                                task_id,
+                                status="paused_manual",
+                                step="otp_timeout",
+                                detail=f"120s 内未收到发往 {row['email']} 的验证码（{mail_cfg['email']} 共 {last_inbox['n']} 封），请手动处理后点击继续",
+                                screenshot_path=shot,
+                            )
+                            return
+
+                        code = str(hit["code"])
+                        db.update_reg_task(
+                            task_id,
+                            status="running",
+                            step="fill_otp",
+                            otp_code=code,
+                            detail=f"已提取验证码 {code}（收件人匹配 {row['email']}），自动回填并提交",
+                        )
+                        snap_now = await web_registrar.inspect_web_snapshot(cdp)
+                        if web_registrar.classify_web_snapshot(snap_now).get("stage") == "captcha":
+                            continue
+
+                        await web_registrar._fill_web_input(
+                            cdp,
+                            'input[placeholder*="验证码"], input[placeholder*="6 位"], input[placeholder*="6-digit"], input[placeholder*="Enter code"], input[data-e2e="code-input"]',
+                            code,
+                        )
+                        otp_filled = True
+                        await asyncio.sleep(0.5)
+                        await web_registrar._click_web_element(cdp, 'button[type="submit"]')
+                        await human_input.human_sleep(3.0, stop_event=stop_ev)
+                        continue
+
+                    # 验证码已填完，尝试提交下一步
+                    await web_registrar._click_web_element(cdp, 'button[type="submit"]')
+                    await human_input.human_sleep(2.5, stop_event=stop_ev)
+                    continue
+
+                unknown_streak += 1
+                if otp_filled and unknown_streak >= 3:
+                    row = db.get_reg_task(task_id) or row
+                    await self._complete_registration(row, web_cdp=cdp)
+                    return
+                if unknown_streak >= 6:
+                    keep_session_open = True
+                    shot = await cdp.capture_screenshot(task_id, "unknown")
+                    db.update_reg_task(
+                        task_id,
+                        status="paused_manual",
+                        step="unknown_screen",
+                        detail="未能自动识别当前网页进度，请查看 Chrome 窗口确认后点击继续",
+                        screenshot_path=shot,
+                    )
+                    return
+                await human_input.human_sleep(1.5, stop_event=stop_ev)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.exception("网页注册任务 #%s 异常", task_id)
+            shot = ""
+            if cdp is not None:
+                shot = await cdp.capture_screenshot(task_id, "error")
+            db.update_reg_task(
+                task_id,
+                status="failed",
+                step="error",
+                detail=f"网页注册异常: {exc}",
+                screenshot_path=shot,
+                finished_at=time.time(),
+            )
+        finally:
+            self._tasks.pop(task_id, None)
+            self._stop_events.pop(task_id, None)
+            if not keep_session_open:
+                sess = self._web_sessions.pop(task_id, None)
+                if sess is not None:
+                    with contextlib.suppress(Exception):
+                        await sess.close()
 
 
 reg_manager = RegManager()
