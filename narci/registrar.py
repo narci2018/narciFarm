@@ -353,8 +353,11 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     if any(c in blob for c in ("注册或登录", "创建账号", "create account", "sign up or log in")):
         return {"stage": "create_account_sheet"}
 
-    # 5) 注册/登录方式选择页（「注册 TikTok / 使用电子邮箱 / 使用手机或邮箱」）
+    # 5) 注册/登录方式选择页（「注册 TikTok / 使用手机号码或电子邮箱 / 使用电子邮箱」）
     method_cues = (
+        "使用手机号码或电子邮箱",
+        "使用手机或电子邮件",
+        "使用电子邮件",
         "使用电子邮箱",
         "use email",
         "使用手机或邮箱",
@@ -369,6 +372,7 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
 
     # 6) 生日选择页
     dob_cues = (
+        "你的生日是哪天",
         "你的生日是什么时候",
         "你的生日",
         "出生日期",
@@ -378,7 +382,7 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     if any(c in blob for c in dob_cues):
         return {"stage": "dob_picker"}
 
-    # 7) 邮箱输入页（「输入电子邮件地址」或带手机/邮箱切换 Tab）
+    # 7) 邮箱输入页（「输入电子邮件地址」或带「手机 / 电子邮件」切换 Tab）
     email_page_cues = (
         "输入电子邮件地址",
         "电子邮件地址",
@@ -391,7 +395,7 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
         "send code",
     )
     has_tab_pair = (
-        ("电子邮箱" in blob or "邮箱" in blob or "email" in blob)
+        ("电子邮件" in blob or "电子邮箱" in blob or "邮箱" in blob or "email" in blob)
         and ("手机" in blob or "phone" in blob)
     )
     if any(c in blob for c in email_page_cues) or has_tab_pair:
@@ -941,33 +945,105 @@ class RegManager:
         *,
         stop_event: Optional[asyncio.Event] = None,
     ) -> bool:
-        """滑动调整成年出生年份并点击下一步（避免误滑进入未成年区间）."""
-        # 默认 TikTok 年份滚轮位于右侧或左侧，取下半区域中心做 4 次轻微向上滚动（年数减小到 1995-2002 左右）
-        cx = int(size[0] * 0.72)
-        y1 = int(size[1] * 0.76)
-        y2 = int(size[1] * 0.60)
-        for _ in range(4):
+        """滑动调整成年出生年份并点击继续（避免误滑进入未成年区间）."""
+        def _find_wheel(ns: list[dict[str, Any]], selectors: list[str]) -> Optional[dict[str, Any]]:
+            parsed = [_parse_selector(s) for s in selectors]
+            for sel in parsed:
+                for n in ns or []:
+                    if warmup._match_node(n, sel) and adb._bounds_rect(n.get("bounds", "")):
+                        return n
+            return None
+
+        def _read_year(ns: list[dict[str, Any]]) -> Optional[int]:
+            for n in ns or []:
+                nid = str(n.get("id") or "")
+                cls = str(n.get("class") or "").lower()
+                if nid == f"{TIKTOK_ANDROID_PKG}:id/k5o" or "edittext" in cls:
+                    m = re.search(r"(?:^|\D)(19\d\d|20\d\d)(?=\D|$)", str(n.get("text") or ""))
+                    if m:
+                        return int(m.group(1))
+            return None
+
+        year_node = _find_wheel(
+            nodes,
+            [
+                f"id={TIKTOK_ANDROID_PKG}:id/year_picker",
+                "desc=年份选择器",
+                "desc~=年份",
+                "desc~=Year",
+            ],
+        )
+        if year_node:
+            rect = adb._bounds_rect(year_node.get("bounds", ""))
+            assert rect is not None
+            x1, y1_box, x2, y2_box = rect
+            cx = (x1 + x2) // 2
+            pad = max(24, int((y2_box - y1_box) * 0.12))
+            top_y = y1_box + pad
+            bot_y = max(top_y + 40, y2_box - pad)
+        else:
+            cx = int(size[0] * 0.26)
+            top_y = int(size[1] * 0.64)
+            bot_y = int(size[1] * 0.79)
+
+        # 实机验证（TikTok Android SeekBar）：向下滑（top_y -> bot_y）使年份减小进入 199x 成年区间；
+        # 若检测到年份文本反而增大则自动反转方向，无年份文本的兼容版本则退回固定次数滑动。
+        swipe_down = True
+        prev_year = _read_year(nodes)
+        nodes_after: list[dict[str, Any]] = []
+        max_swipes = 10
+        untracked_swipes = 0
+
+        for step_i in range(max_swipes):
             if stop_event is not None and stop_event.is_set():
                 return False
-            await adb.input_swipe(serial, cx, y1, cx, y2, duration_ms=260)
+            sy1, sy2 = (top_y, bot_y) if swipe_down else (bot_y, top_y)
+            await adb.input_swipe(serial, cx, sy1, cx, sy2, duration_ms=240)
             await human_input.human_sleep(0.35, stop_event=stop_event)
-        nodes_after = await _dump_nodes(serial)
-        if match_keywords_in_nodes(nodes_after, CAPTCHA_KEYWORDS):
-            return False
+
+            nodes_after = await _dump_nodes(serial)
+            if match_keywords_in_nodes(nodes_after, CAPTCHA_KEYWORDS):
+                return False
+
+            cur_year = _read_year(nodes_after)
+            if cur_year is not None:
+                if 1988 <= cur_year <= 2001:
+                    break
+                if prev_year is not None and step_i <= 2 and cur_year > prev_year:
+                    swipe_down = not swipe_down
+                prev_year = cur_year
+            else:
+                untracked_swipes += 1
+                if untracked_swipes >= 4:
+                    break
+
+        month_node = _find_wheel(
+            nodes_after or nodes,
+            [f"id={TIKTOK_ANDROID_PKG}:id/nox", "desc=月份选择器", "desc~=月份"],
+        )
+        if month_node:
+            m_rect = adb._bounds_rect(month_node.get("bounds", ""))
+            if m_rect:
+                mx = (m_rect[0] + m_rect[2]) // 2
+                mpad = max(20, int((m_rect[3] - m_rect[1]) * 0.15))
+                await adb.input_swipe(serial, mx, m_rect[1] + mpad, mx, max(m_rect[1] + mpad + 30, m_rect[3] - mpad), duration_ms=220)
+                await human_input.human_sleep(0.25, stop_event=stop_event)
+
         return await _tap_or_fallback(
             serial,
             nodes_after or nodes,
             [
+                f"id={TIKTOK_ANDROID_PKG}:id/abr",
                 f"id={TIKTOK_ANDROID_PKG}:id/i2o",
                 f"id={TIKTOK_ANDROID_PKG}:id/eug",
                 f"id={TIKTOK_ANDROID_PKG}:id/ms0",
-                "text=下一步",
-                "text=Next",
                 "text=继续",
                 "text=Continue",
+                "text=下一步",
+                "text=Next",
             ],
             size,
-            android_pct=(0.50, 0.56),
+            android_pct=(0.50, 0.87),
             ios_pct=(0.50, 0.56),
         )
 
@@ -1258,18 +1334,28 @@ class RegManager:
                         serial,
                         nodes,
                         [
+                            "desc=使用手机号码或电子邮箱",
+                            "text=使用手机号码或电子邮箱",
+                            "text~=使用手机号码或电子邮箱",
                             "desc=使用电子邮箱",
                             "text=使用电子邮箱",
+                            "desc~=使用电子邮箱",
                             "text~=使用电子邮箱",
+                            "desc~=电子邮箱",
+                            "text~=电子邮箱",
+                            "desc~=Use phone or email",
+                            "text~=Use phone or email",
                             "desc~=Use email",
                             "text~=Use email",
                             "text=使用手机或邮箱",
                             "text=使用手机号或邮箱",
                             "text=Use phone or email",
                             "text~=phone or email",
+                            "desc~=email",
+                            "text~=email",
                         ],
                         size,
-                        android_pct=(0.50, 0.54),
+                        android_pct=(0.50, 0.27),
                         ios_pct=(0.50, 0.54),
                     )
                     await human_input.human_sleep(1.5, stop_event=stop_ev)
@@ -1285,15 +1371,23 @@ class RegManager:
                 if stage == "email_entry":
                     unknown_streak = 0
                     db.update_reg_task(task_id, step="email_entry", detail=f"填写注册邮箱 {row['email']}")
-                    # 若当前页面存在「手机 / 电子邮箱」双 Tab，才先点选「电子邮箱 / Email」Tab
+                    # 若当前页面存在「手机 / 电子邮件」双 Tab，先点选「电子邮件 / 电子邮箱 / Email」Tab
                     blob_low = "\n".join(_node_text(n).lower() for n in nodes)
                     if ("手机" in blob_low or "phone" in blob_low) and (
-                        "电子邮箱" in blob_low or "邮箱" in blob_low or "email" in blob_low
+                        "电子邮件" in blob_low or "电子邮箱" in blob_low or "邮箱" in blob_low or "email" in blob_low
                     ):
                         await _tap_first_matching(
                             serial,
                             nodes,
-                            ["text=电子邮箱", "text=邮箱", "text=Email"],
+                            [
+                                "text=电子邮件",
+                                "desc=电子邮件",
+                                "text=电子邮箱",
+                                "desc=电子邮箱",
+                                "text=邮箱",
+                                "text=Email",
+                                "desc=Email",
+                            ],
                             size,
                         )
                         await human_input.human_sleep(0.8, stop_event=stop_ev)

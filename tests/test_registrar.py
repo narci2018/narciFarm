@@ -828,3 +828,143 @@ def test_pre_reg_auto_logout_and_first_launch_onboarding(isolated_db, monkeypatc
         assert any(a[0] == "swipe" for a in actions)
 
     asyncio.run(run_flow())
+
+
+def test_sm_n950u1_method_chooser_dob_year_picker_and_email_tab(isolated_db, monkeypatch):
+    # 1) 阶段识别：覆盖「使用手机号码或电子邮箱」「你的生日是哪天」「手机 / 电子邮件」双 Tab
+    assert registrar.detect_screen_stage([
+        {"text": "注册 TikTok"},
+        {"id": "com.zhiliaoapp.musically:id/eb0", "desc": "使用手机号码或电子邮箱", "text": "使用手机号码或电子邮箱"},
+        {"id": "com.zhiliaoapp.musically:id/eb0", "text": "使用 Google 账号继续"},
+    ])["stage"] == "method_chooser"
+
+    assert registrar.detect_screen_stage([
+        {"text": "你的生日是哪天？"},
+        {"id": "com.zhiliaoapp.musically:id/year_picker", "desc": "年份选择器"},
+    ])["stage"] == "dob_picker"
+
+    # 切入后默认停在「手机」Tab，必须识别为 email_entry 并切至「电子邮件」Tab
+    assert registrar.detect_screen_stage([
+        {"text": "注册"},
+        {"text": "手机", "desc": "手机"},
+        {"text": "电子邮件", "desc": "电子邮件"},
+        {"class": "android.widget.EditText", "text": "手机号码"},
+        {"id": "com.zhiliaoapp.musically:id/eug", "text": "继续"},
+    ])["stage"] == "email_entry"
+
+    mc = db.create_mail_config("catch@example.com", "pw", imap_host="mail.example.com", security="plain", alias_pattern="*@tk168.example.com")
+
+    # 2) 动态模拟 year_picker 向下滑动逐步减小年份至成年区间，再点「继续」切 Tab 填入邮箱
+    dob_years = ["生日", "2020年12月26日", "2011年12月26日", "1996年12月26日"]
+    dob_idx = {"i": 0}
+    step_state = {"stage": "method_chooser"}
+    actions = []
+
+    def _cur_dob_nodes():
+        return [
+            {"text": "你的生日是哪天？"},
+            {"id": "com.zhiliaoapp.musically:id/k5o", "class": "android.widget.EditText", "text": dob_years[dob_idx["i"]]},
+            {"id": "com.zhiliaoapp.musically:id/year_picker", "class": "android.widget.SeekBar", "desc": "年份选择器", "bounds": "[173,1334][383,1691]", "center": (278, 1512)},
+            {"id": "com.zhiliaoapp.musically:id/nox", "class": "android.widget.SeekBar", "desc": "月份选择器", "bounds": "[435,1334][645,1691]", "center": (540, 1512)},
+            {"id": "com.zhiliaoapp.musically:id/abr", "class": "android.widget.Button", "text": "继续", "bounds": "[84,1754][996,1870]", "center": (540, 1812)},
+        ]
+
+    async def fake_dump(serial, timeout=12):
+        st = step_state["stage"]
+        if st == "method_chooser":
+            return [
+                {"text": "注册 TikTok"},
+                {"id": "com.zhiliaoapp.musically:id/eb0", "desc": "使用手机号码或电子邮箱", "text": "使用手机号码或电子邮箱", "bounds": "[63,504][1017,630]", "center": (540, 567)},
+                {"id": "com.zhiliaoapp.musically:id/eb0", "desc": "使用 Google 账号继续", "text": "使用 Google 账号继续", "bounds": "[63,794][1017,920]", "center": (540, 857)},
+            ]
+        if st == "dob_picker":
+            return _cur_dob_nodes()
+        if st == "phone_tab":
+            return [
+                {"text": "注册"},
+                {"text": "手机", "desc": "手机", "center": (310, 253)},
+                {"text": "电子邮件", "desc": "电子邮件", "bounds": "[540,200][1001,305]", "center": (771, 253)},
+                {"class": "android.widget.EditText", "text": "手机号码", "center": (640, 432)},
+                {"id": "com.zhiliaoapp.musically:id/eug", "text": "继续", "center": (540, 1116)},
+            ]
+        if st == "email_tab":
+            return [
+                {"text": "注册"},
+                {"text": "手机", "desc": "手机", "center": (310, 253)},
+                {"text": "电子邮件", "desc": "电子邮件", "center": (771, 253)},
+                {"class": "android.widget.EditText", "text": "电子邮件地址", "bounds": "[121,406][959,458]", "center": (540, 432)},
+                {"id": "com.zhiliaoapp.musically:id/eug", "text": "继续", "bounds": "[84,942][996,1079]", "center": (540, 1010)},
+            ]
+        if st == "otp_entry":
+            return [{"text": "查看你的邮箱"}, {"text": "重新发送验证码"}]
+        if st == "password_entry":
+            return [{"text": "选择密码"}, {"class": "android.widget.EditText", "center": (466, 511)}, {"text": "下一步", "center": (540, 997)}]
+        if st == "username_entry":
+            return [{"text": "选择用户名"}, {"class": "android.widget.EditText", "center": (466, 626)}, {"text": "下一步", "center": (540, 845)}]
+        return [{"text": "完善主页"}, {"text": "粉丝"}, {"desc": "主页菜单", "center": (1006, 131)}]
+
+    async def fake_tap(s, x, y, size, bounds=None):
+        actions.append(("tap", x, y))
+        if (x, y) == (540, 567) and step_state["stage"] == "method_chooser":
+            step_state["stage"] = "dob_picker"
+        elif (x, y) == (540, 1812) and step_state["stage"] == "dob_picker":
+            step_state["stage"] = "phone_tab"
+        elif (x, y) == (771, 253) and step_state["stage"] == "phone_tab":
+            step_state["stage"] = "email_tab"
+        elif (x, y) == (540, 1010) and step_state["stage"] == "email_tab":
+            step_state["stage"] = "otp_entry"
+        elif (x, y) == (540, 997) and step_state["stage"] == "password_entry":
+            step_state["stage"] = "username_entry"
+        elif (x, y) == (540, 845) and step_state["stage"] == "username_entry":
+            step_state["stage"] = "done"
+
+    async def fake_swipe(s, x1, y1, x2, y2, duration_ms=280):
+        actions.append(("swipe", x1, y1, y2))
+        if step_state["stage"] == "dob_picker" and 173 <= x1 <= 383 and y2 > y1:
+            if dob_idx["i"] < len(dob_years) - 1:
+                dob_idx["i"] += 1
+
+    async def fake_text(s, txt):
+        actions.append(("text", txt))
+        if step_state["stage"] == "otp_entry":
+            step_state["stage"] = "password_entry"
+
+    monkeypatch.setattr(adb, "list_devices", lambda: asyncio.sleep(0, result=[{"serial": "192.168.11.60:5555", "state": "device"}]))
+    monkeypatch.setattr(adb, "ensure_awake", lambda s: asyncio.sleep(0))
+    monkeypatch.setattr(adb, "get_screen_size", lambda s: asyncio.sleep(0, result=(1080, 2094)))
+    monkeypatch.setattr(adb, "launch_app", lambda s, p: asyncio.sleep(0))
+    monkeypatch.setattr(adb, "dump_hierarchy", fake_dump)
+    monkeypatch.setattr(adb, "input_swipe", fake_swipe)
+    monkeypatch.setattr(adb, "input_text_unicode", fake_text)
+    monkeypatch.setattr(adb, "screenshot_bytes", lambda s, timeout=15: asyncio.sleep(0, result=b"\x89PNG\r\n\x1a\n"))
+    monkeypatch.setattr(human_input, "human_tap", fake_tap)
+    monkeypatch.setattr(human_input, "human_tap_pct", lambda s, xp, yp, size: asyncio.sleep(0))
+    monkeypatch.setattr(human_input, "human_sleep", lambda sec, stop_event=None: asyncio.sleep(0))
+    monkeypatch.setattr(mail_client, "async_snapshot_uids", lambda cfg: asyncio.sleep(0, result={"1"}))
+    monkeypatch.setattr(mail_client, "poll_verification_code", lambda *a, **kw: asyncio.sleep(0, result={"code": "334455", "protocol": "imap_plain", "uid": "2"}))
+
+    async def run_flow():
+        res = await registrar.reg_manager.start_registration(
+            ["192.168.11.60:5555"],
+            mail_config_id=mc["id"],
+            mode="plus_alias",
+        )
+        tid = res["started"][0]["id"]
+        for _ in range(60):
+            row = db.get_reg_task(tid)
+            if row["status"] == "success":
+                break
+            await asyncio.sleep(0.02)
+        done = db.get_reg_task(tid)
+        assert done["status"] == "success"
+        # 确认精确命中了邮箱按钮、左侧年份向下滑动、继续、电子邮件 Tab
+        assert ("tap", 540, 567) in actions
+        assert ("tap", 540, 857) not in actions
+        year_swipes = [a for a in actions if a[0] == "swipe" and 173 <= a[1] <= 383]
+        assert len(year_swipes) == 3
+        assert all(s[3] > s[2] for s in year_swipes)  # y2 > y1 (向下滑减小年份)
+        assert ("tap", 540, 1812) in actions
+        assert ("tap", 771, 253) in actions
+        assert ("tap", 540, 1010) in actions
+
+    asyncio.run(run_flow())
