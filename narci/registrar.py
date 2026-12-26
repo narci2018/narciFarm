@@ -322,14 +322,14 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     ):
         return {"stage": "first_launch_terms"}
 
-    # 3c) 自动退出已有账号弹窗/设置页（必须在 logged_in 前识别）
+    # 3c) 自动退出已有账号弹窗/设置页（必须在 profile_menu 与 logged_in 前识别）
     if ("确定要退出登录吗" in blob or "are you sure you want to log out" in blob) and (
         "退出登录" in blob or "log out" in blob
     ):
         return {"stage": "logout_confirm"}
 
     if ("设置与隐私" in blob or "settings and privacy" in blob) and (
-        "动态中心" in blob or "你的二维码" in blob or "余额" in blob or "activity center" in blob or "balance" in blob
+        "你的二维码" in blob or "余额" in blob or "your qr code" in blob or "balance" in blob
     ):
         return {"stage": "profile_menu"}
 
@@ -1100,9 +1100,17 @@ class RegManager:
                         ["text=退出登录", "desc=退出登录", "text=Log out", "desc=Log out"],
                         size,
                     )
-                    if not hit_logout and logout_scrolls < 6:
+                    if not hit_logout and logout_scrolls < 8:
                         logout_scrolls += 1
                         await adb.input_swipe(serial, int(size[0] * 0.5), int(size[1] * 0.78), int(size[0] * 0.5), int(size[1] * 0.24), duration_ms=280)
+                    elif not hit_logout:
+                        await self._pause_for_manual(
+                            task_id,
+                            serial,
+                            "已到达「设置与隐私」底部但未找到「退出登录」按钮，请查看投屏协助退出后点击继续",
+                            step="logout_not_found",
+                        )
+                        return
                     await human_input.human_sleep(1.2, stop_event=stop_ev)
                     continue
 

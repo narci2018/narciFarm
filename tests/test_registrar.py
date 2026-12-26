@@ -744,8 +744,11 @@ def test_pre_reg_auto_logout_and_first_launch_onboarding(isolated_db, monkeypatc
         {"text": "@user9151487905001"}, {"text": "完善主页"}, {"text": "粉丝"}, {"desc": "主页菜单"},
     ])["stage"] == "logged_in"
     assert registrar.detect_screen_stage([
-        {"text": "动态中心"}, {"text": "设置与隐私"},
+        {"text": "余额"}, {"text": "你的二维码"}, {"text": "动态中心"}, {"text": "设置与隐私"},
     ])["stage"] == "profile_menu"
+    assert registrar.detect_screen_stage([
+        {"text": "设置与隐私"}, {"text": "分享主页"}, {"text": "动态中心"}, {"text": "通知"},
+    ])["stage"] == "settings_logout"
     assert registrar.detect_screen_stage([
         {"text": "设置与隐私"}, {"text": "退出登录"},
     ])["stage"] == "settings_logout"
@@ -758,8 +761,8 @@ def test_pre_reg_auto_logout_and_first_launch_onboarding(isolated_db, monkeypatc
     screens = [
         # 已登录账号主页 -> 绝不误判为注册成功，而是点「主页菜单」
         [{"text": "完善主页"}, {"text": "粉丝"}, {"desc": "主页菜单", "center": (1006, 131)}],
-        [{"text": "动态中心"}, {"text": "设置与隐私", "center": (621, 1100)}],
-        [{"text": "设置与隐私"}, {"text": "隐私中心"}],
+        [{"text": "余额"}, {"text": "你的二维码"}, {"text": "动态中心"}, {"text": "设置与隐私", "center": (621, 1100)}],
+        [{"text": "设置与隐私"}, {"text": "分享主页"}, {"text": "动态中心"}, {"text": "隐私中心"}],
         [{"text": "设置与隐私"}, {"text": "退出登录", "center": (232, 1865)}],
         [{"text": "确定要退出登录吗？"}, {"text": "退出登录", "center": (540, 1867)}, {"text": "取消"}],
         # 退出后进入首次引导页或信息流 -> 切换主页 -> 注册
