@@ -978,3 +978,20 @@ def test_sm_n950u1_method_chooser_dob_year_picker_and_email_tab(isolated_db, mon
         assert ("tap", 540, 1010) in actions
 
     asyncio.run(run_flow())
+
+    # 3) 「条款更新」弹窗（「同意条款 / 暂时不要」）必须被自动安全点掉，不能停留在 unknown
+    popup_taps = []
+    monkeypatch.setattr(human_input, "human_tap", lambda s, x, y, size, bounds=None: asyncio.sleep(0, result=popup_taps.append((x, y))))
+    hit = asyncio.run(
+        registrar._dismiss_safe_popups(
+            "192.168.11.60:5555",
+            [
+                {"text": "条款更新"},
+                {"text": "同意条款", "bounds": "[540,1248][1012,1373]", "center": (776, 1310)},
+                {"text": "暂时不要", "bounds": "[67,1248][539,1373]", "center": (303, 1310)},
+            ],
+            (1080, 2094),
+        )
+    )
+    assert hit == "同意条款"
+    assert popup_taps == [(776, 1310)]
