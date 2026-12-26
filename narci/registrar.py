@@ -311,13 +311,24 @@ def detect_screen_stage(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     if any(c in blob for c in onboarding_cues):
         return {"stage": "onboarding_skip"}
 
-    # 3b) 首次启动条款与隐私协议页
+    # 3b) 首次启动条款与隐私协议页（绝不误伤登录/注册弹窗底部的「继续即表示你同意我们的服务条款...隐私政策」免责声明）
     if (
         ("服务条款" in blob or "terms of service" in blob)
         and ("隐私政策" in blob or "privacy policy" in blob)
-        and ("同意并继续" in blob or "agree and continue" in blob or "继续" in blob)
+        and (
+            "同意并继续" in blob
+            or "agree and continue" in blob
+            or "全部接受" in blob
+            or "accept all" in blob
+        )
         and "注册 tiktok" not in blob
         and "sign up for tiktok" not in blob
+        and "登录 tiktok" not in blob
+        and "log in to tiktok" not in blob
+        and "还没有账号" not in blob
+        and "don't have an account" not in blob
+        and "使用 facebook" not in blob
+        and "使用 google" not in blob
         and "选择用户名" not in blob
     ):
         return {"stage": "first_launch_terms"}
@@ -1343,6 +1354,10 @@ class RegManager:
                             "text~=使用电子邮箱",
                             "desc~=电子邮箱",
                             "text~=电子邮箱",
+                            "desc~=电子邮件",
+                            "text~=电子邮件",
+                            "desc~=邮箱",
+                            "text~=邮箱",
                             "desc~=Use phone or email",
                             "text~=Use phone or email",
                             "desc~=Use email",

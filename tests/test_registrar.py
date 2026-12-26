@@ -854,6 +854,16 @@ def test_sm_n950u1_method_chooser_dob_year_picker_and_email_tab(isolated_db, mon
 
     mc = db.create_mail_config("catch@example.com", "pw", imap_host="mail.example.com", security="plain", alias_pattern="*@tk168.example.com")
 
+    # 1b) 登录弹窗底部的「继续即表示你同意我们的服务条款...隐私政策」绝不能误判为首次启动条款页
+    assert registrar.detect_screen_stage([
+        {"text": "登录 TikTok"},
+        {"text": "使用手机号码/电子邮箱/用户名登录"},
+        {"text": "使用 Facebook"},
+        {"text": "使用 Google"},
+        {"text": "继续即表示你同意我们的服务条款并确认已阅读我们的隐私政策，了解我们如何收集、使用及分享你的数据。"},
+        {"text": "还没有账号？注册"},
+    ])["stage"] == "login_sheet"
+
     # 2) 动态模拟 year_picker 向下滑动逐步减小年份至成年区间，再点「继续」切 Tab 填入邮箱
     dob_years = ["生日", "2020年12月26日", "2011年12月26日", "1996年12月26日"]
     dob_idx = {"i": 0}
