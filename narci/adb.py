@@ -788,6 +788,30 @@ async def install(serial: str, apk_path: str, extra_args: Optional[list[str]] = 
     return out.decode("utf-8", "replace").strip()
 
 
+async def install_multiple(serial: str, apk_paths: list[str], extra_args: Optional[list[str]] = None,
+                           timeout: float = 600) -> str:
+    paths = [str(p) for p in (apk_paths or []) if str(p).strip()]
+    if not paths:
+        raise AdbError("未提供任何可安装的 APK 文件")
+    if len(paths) == 1:
+        return await install(serial, paths[0], extra_args=extra_args, timeout=timeout)
+    out = await _run_ok(["install-multiple", "-r", *(extra_args or []), *paths], device=serial, timeout=timeout)
+    return out.decode("utf-8", "replace").strip()
+
+
+async def pull(serial: str, remote: str, local: str, timeout: float = 300) -> None:
+    await _run_ok(["pull", remote, local], device=serial, timeout=timeout)
+
+
+async def get_package_paths(serial: str, package: str, timeout: float = 15) -> list[str]:
+    out = await _run_ok(["shell", f"pm path {shlex.quote(package)}"], device=serial, timeout=timeout)
+    return [
+        line.strip()[8:]
+        for line in out.decode("utf-8", "replace").splitlines()
+        if line.strip().startswith("package:")
+    ]
+
+
 async def screenshot_bytes(serial: str, timeout: float = 20) -> bytes:
     """exec-out screencap -p 返回原始 PNG 字节。"""
     if mobile_hub.is_mobile(serial):

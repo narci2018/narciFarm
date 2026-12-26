@@ -53,6 +53,7 @@ async function init() {
   bindOverview();
   bindBroadcast();
   bindBatch();
+  if (window.AppHubUI) AppHubUI.init();
   bindScenario();
   $('tpl-upload').onchange = async (e) => {
     const f = e.target.files[0];
@@ -289,7 +290,7 @@ function bindOverview() {
 
 function fillDeviceSelects() {
   const online = State.devices.filter(d => d.state === 'device');
-  for (const [selId] of [['bc-master'], ['cs-device'], ['am-device'], ['dt-device']]) {
+  for (const [selId] of [['bc-master'], ['cs-device'], ['am-device'], ['dt-device'], ['hub-pull-device']]) {
     const sel = $(selId);
     if (!sel) continue;
     const cur = sel.value;
@@ -354,6 +355,7 @@ function bindTabs() {
       tab.classList.add('active');
       $(`tab-${tab.dataset.tab}`).classList.add('active');
       if (tab.dataset.tab === 'captures') loadCaptures();
+      if (tab.dataset.tab === 'batch' && window.AppHubUI) AppHubUI.refresh();
       if (tab.dataset.tab === 'apps') loadApps();
       if (tab.dataset.tab === 'devtools') { refreshDevTools(); loadPlugins(); }
       if (tab.dataset.tab === 'scenario') loadTemplates();
@@ -581,19 +583,19 @@ async function runPolicyCommand() {
 function bindBatch() {
   $('batch-install').onclick = async () => {
     const f = $('batch-apk').files[0];
-    if (!f) return toast('请选择 APK 文件', 'error');
+    if (!f) return toast('请选择 .apk / .xapk / .apkm / .apks 文件', 'error');
     const serials = window.appSelectedDevices();
     if (!serials.length) return toast('请先勾选设备', 'error');
     const box = $('batch-install-result');
     box.textContent = `上传 ${f.name} (${(f.size / 1048576).toFixed(1)}MB)...`;
-    for (const s of serials) {
+    await Promise.all(serials.map(async (s) => {
       const fd = new FormData();
       fd.append('apk', f);
       try {
         const r = await API.post(`/api/devices/${encodeURIComponent(s)}/install`, fd);
         box.textContent += `\n[${s}] ${r.out || 'OK'}`;
       } catch (e) { box.textContent += `\n[${s}] 失败: ${e.message}`; }
-    }
+    }));
   };
   $('batch-push').onclick = async () => {
     const f = $('batch-file').files[0];
@@ -882,12 +884,20 @@ function renderApps() {
      <td style="white-space:nowrap">
        <button class="btn small" data-act="launch" data-pkg="${esc(p)}">启动</button>
        <button class="btn small" data-act="stop" data-pkg="${esc(p)}">停止</button>
+       <button class="btn small" data-act="pull_repo" data-pkg="${esc(p)}">提取入库</button>
+       <button class="btn small primary" data-act="clone_selected" data-pkg="${esc(p)}">分发给选中设备</button>
        <button class="btn small danger" data-act="uninstall" data-pkg="${esc(p)}">卸载</button>
      </td></tr>`).join('');
   tb.querySelectorAll('button[data-act]').forEach(btn => {
     btn.onclick = async () => {
       const pkg = btn.dataset.pkg, act = btn.dataset.act;
       const serial = $('am-device').value;
+      if (act === 'pull_repo' && window.AppHubUI) {
+        return AppHubUI.pullToRepo(serial, pkg);
+      }
+      if (act === 'clone_selected' && window.AppHubUI) {
+        return AppHubUI.pullAndClone(serial, pkg);
+      }
       if (act === 'uninstall' && !confirm(`确认在 ${serial} 上卸载 ${pkg}？`)) return;
       try {
         const r = await API.post(`/api/devices/${encodeURIComponent(serial)}/apps/${encodeURIComponent(pkg)}/${act}`);

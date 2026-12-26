@@ -425,12 +425,51 @@
       </div>
 
       <div class="pane-card" data-subtab="deploy">
-        <h3>批量安装 APK</h3>
-        <div class="form-row">
-          <input type="file" id="batch-apk" accept=".apk">
-          <button id="batch-install" class="btn primary">安装到选中设备</button>
+        <div class="hub-section-head">
+          <div>
+            <h3>免账号应用分发中心</h3>
+            <div class="hint">无需登录 Google Play 或手机应用商店：支持免账号商店一键预装、全格式包（.apk / .xapk / .apkm / .apks）群装、直链拉取及从已装手机离线提取克隆。</div>
+          </div>
+          <button type="button" id="hub-repo-refresh" class="btn small">刷新软件库</button>
         </div>
-        <div id="batch-install-result" class="result-box"></div>
+
+        <div class="hub-block-title">一、免登录商店预设（点击即缓存并群发到所有选中设备）</div>
+        <div id="hub-preset-grid" class="hub-preset-grid"></div>
+
+        <div class="hub-block-title">二、从已装设备离线提取应用（克隆给新手机，无需外网找包）</div>
+        <div class="form-row">
+          <select id="hub-pull-device" title="选择已安装目标 App 的源手机"></select>
+          <input id="hub-pull-pkg" class="mono" placeholder="输入包名，如 com.zhiliaoapp.musically" style="min-width:250px;flex:1">
+          <button type="button" class="btn small" data-hub-pkg-fill="com.zhiliaoapp.musically">填入 TikTok 包名</button>
+          <button type="button" id="hub-pull-save" class="btn">提取入库</button>
+          <button type="button" id="hub-pull-clone" class="btn primary">提取并群装到选中设备</button>
+        </div>
+
+        <div class="hub-block-title">三、本地全格式安装包 / 直链 URL 下载</div>
+        <div class="form-row">
+          <input type="file" id="batch-apk" accept=".apk,.xapk,.apkm,.apks,.zip">
+          <button id="batch-install" class="btn primary">直接安装到选中设备</button>
+          <button type="button" id="hub-upload-repo" class="btn">入库保存</button>
+        </div>
+        <div class="form-row" style="margin-top:8px">
+          <input id="hub-dl-url" class="mono" placeholder="粘贴直链 URL（支持 .apk / .xapk / .apkm）" style="min-width:280px;flex:2">
+          <input id="hub-dl-name" placeholder="备注名称（可选）" style="min-width:140px;flex:0.6">
+          <button type="button" id="hub-dl-save" class="btn">拉取入库</button>
+          <button type="button" id="hub-dl-install" class="btn primary">拉取并群装</button>
+        </div>
+
+        <div class="hub-section-head" style="margin-top:14px">
+          <div class="hub-block-title" style="margin:0">四、本地软件库（已缓存，新机接入一键群发）</div>
+          <span id="hub-repo-dir" class="hint mono" style="font-size:11px"></span>
+        </div>
+        <div style="overflow-x:auto">
+          <table class="data-table">
+            <thead><tr><th>名称 / 文件</th><th>包名</th><th>格式</th><th>大小</th><th>来源</th><th>操作</th></tr></thead>
+            <tbody id="hub-repo-tbody"></tbody>
+          </table>
+        </div>
+
+        <div id="batch-install-result" class="result-box" style="margin-top:10px"></div>
       </div>
       <div class="pane-card" data-subtab="deploy">
         <h3>批量推送文件</h3>
@@ -1900,6 +1939,7 @@
 <script src="/static/js/scenario.js?v=060"></script>
 <script src="/static/js/qr-mini.js?v=060"></script>
 <script src="/static/js/app.js?v=060"></script>
+<script src="/static/js/app_hub.js?v=060"></script>
 <script src="/static/js/warmup.js?v=060"></script>
 <script src="/static/js/reg.js?v=060"></script>
 <script src="/static/js/ui-shell.js?v=060"></script>

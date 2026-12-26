@@ -14,7 +14,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import (adb, auth as _auth, db, devicepolicy, distribution,
+from . import (adb, app_hub, auth as _auth, db, devicepolicy, distribution,
                mail_client, netlimit as _netlimit_mod, plugins,
                registrar, reports, risk_control, scenario, scheduler,
                vision, warmup, warmup_profiles)
@@ -1026,11 +1026,14 @@ async def api_screenshot_live(serial: str):
 @app.post("/api/devices/{serial}/install")
 async def api_install(serial: str, apk: UploadFile = File(...), args: str = Form("")):
     extra = [a for a in args.split() if a]
-    dest = UPLOADS_DIR / apk.filename
+    dest = UPLOADS_DIR / Path(str(apk.filename or "app.apk")).name
     with open(dest, "wb") as f:
         while chunk := await apk.read(1 << 20):
             f.write(chunk)
-    out = await adb.install(serial, str(dest), extra_args=extra)
+    try:
+        out = await app_hub.install_package_file(serial, dest, extra_args=extra)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     return {"out": out}
 
 
@@ -3903,6 +3906,102 @@ async def api_delete_reg_task(task_id: int, _=Depends(_auth.require_user)):
         raise HTTPException(404, "注册任务不存在")
     await registrar.reg_manager.stop_task(task_id)
     db.delete_reg_task(int(task_id))
+    return {"ok": True}
+
+
+@app.get("/api/apk_repo")
+async def api_apk_repo_list(_=Depends(_auth.require_user)):
+    return {
+        "items": app_hub.list_repo_items(),
+        "presets": app_hub.PRESET_CATALOG,
+        "repo_dir": str(app_hub.repo_dir()),
+    }
+
+
+@app.post("/api/apk_repo/upload")
+async def api_apk_repo_upload(
+    apk: UploadFile = File(...),
+    name: str = Form(""),
+    package: str = Form(""),
+    _=Depends(_auth.require_user),
+):
+    fname = Path(str(apk.filename or "upload.apk")).name
+    dest = UPLOADS_DIR / fname
+    with open(dest, "wb") as f:
+        while chunk := await apk.read(1 << 20):
+            f.write(chunk)
+    try:
+        item = app_hub.register_package_in_repo(
+            dest,
+            filename=fname,
+            name=name,
+            package=package,
+            source="upload",
+            move_src=True,
+        )
+    except ValueError as e:
+        with suppress(OSError):
+            dest.unlink()
+        raise HTTPException(400, str(e))
+    return {"ok": True, "item": item}
+
+
+@app.post("/api/apk_repo/download")
+async def api_apk_repo_download(body: dict = None, _=Depends(_auth.require_user)):
+    body = body or {}
+    preset_id = str(body.get("preset_id") or "").strip()
+    url = str(body.get("url") or "").strip()
+    try:
+        if preset_id:
+            item = await app_hub.download_preset_to_repo(preset_id)
+        elif url:
+            item = await app_hub.download_url_to_repo(
+                url,
+                name=str(body.get("name") or "").strip(),
+                package=str(body.get("package") or "").strip(),
+            )
+        else:
+            raise ValueError("请提供 preset_id 或下载直链 url")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(502, f"下载或校验安装包失败: {e}")
+    return {"ok": True, "item": item}
+
+
+@app.post("/api/apk_repo/pull_from_device")
+async def api_apk_repo_pull_from_device(body: dict = None, _=Depends(_auth.require_user)):
+    body = body or {}
+    serial = str(body.get("serial") or "").strip()
+    package = str(body.get("package") or "").strip()
+    name = str(body.get("name") or "").strip()
+    if not serial or not package:
+        raise HTTPException(400, "请选择源设备并填写目标应用包名")
+    try:
+        item = await app_hub.pull_package_from_device(serial, package, name=name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except adb.AdbError as e:
+        raise HTTPException(502, f"提取设备应用失败: {e}")
+    return {"ok": True, "item": item}
+
+
+@app.post("/api/apk_repo/{item_id}/install")
+async def api_apk_repo_install(item_id: str, body: dict = None, _=Depends(_auth.require_user)):
+    body = body or {}
+    serials = body.get("serials") or []
+    extra = [str(x).strip() for x in (body.get("extra_args") or []) if str(x).strip()]
+    try:
+        res = await app_hub.batch_install_repo_item(item_id, serials, extra_args=extra or None)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return res
+
+
+@app.delete("/api/apk_repo/{item_id}")
+async def api_apk_repo_delete(item_id: str, _=Depends(_auth.require_user)):
+    if not app_hub.delete_repo_item(item_id):
+        raise HTTPException(404, "软件库条目不存在")
     return {"ok": True}
 
 

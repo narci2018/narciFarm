@@ -31,6 +31,7 @@ DATA_DIR = Path(os.environ.get("NARCI_DATA_DIR", WRITABLE_DIR / "data"))
 CAPTURES_DIR = Path(os.environ.get("NARCI_CAPTURES_DIR", WRITABLE_DIR / "captures"))
 REPORTS_DIR = Path(os.environ.get("NARCI_REPORTS_DIR", WRITABLE_DIR / "reports"))
 UPLOADS_DIR = DATA_DIR / "uploads"
+APK_REPO_DIR = Path(os.environ.get("NARCI_APK_REPO_DIR", DATA_DIR / "apk_repo"))
 DB_PATH = DATA_DIR / "narci.db"
 
 STATIC_DIR = BASE_DIR / "static"
@@ -104,5 +105,5 @@ LAN_SCAN_CONCURRENCY = int(os.environ.get("NARCI_LAN_SCAN_CONCURRENCY", "64"))
 POSTHOG_KEY = os.environ.get("NARCI_POSTHOG_KEY", "").strip()
 POSTHOG_HOST = os.environ.get("NARCI_POSTHOG_HOST", "https://us.i.posthog.com").strip()
 
-for _d in (DATA_DIR, CAPTURES_DIR, UPLOADS_DIR):
+for _d in (DATA_DIR, CAPTURES_DIR, UPLOADS_DIR, APK_REPO_DIR):
     _d.mkdir(parents=True, exist_ok=True)
