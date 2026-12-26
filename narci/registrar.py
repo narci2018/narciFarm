@@ -1114,7 +1114,7 @@ class RegManager:
                 "otp_entry", "fill_otp", "password_entry", "username_entry", "interests_skip", "onboarding_skip"
             )
 
-            for _step_idx in range(42):
+            for _step_idx in range(52):
                 if stop_ev.is_set():
                     return
 
@@ -1384,6 +1384,20 @@ class RegManager:
 
                 if stage == "dob_picker":
                     unknown_streak = 0
+                    # 首次冷启动可能会先弹出游客年龄门槛页，底部带「想获得更多精彩功能？注册」，直接点击进入注册弹窗
+                    if not email_submitted and await _tap_first_matching(
+                        serial,
+                        nodes,
+                        [
+                            f"id={TIKTOK_ANDROID_PKG}:id/mvo",
+                            "text=想获得更多精彩功能？注册",
+                            "text~=想获得更多精彩功能",
+                        ],
+                        size,
+                    ):
+                        db.update_reg_task(task_id, step="open_signup_from_dob", detail="跳过游客年龄页，直接点击底部「注册」")
+                        await human_input.human_sleep(1.5, stop_event=stop_ev)
+                        continue
                     db.update_reg_task(task_id, step="dob_picker", detail=f"设置成年出生日期 ({row.get('birthday', '')}) 并继续")
                     await self._step_dob(serial, nodes, size, stop_event=stop_ev)
                     await human_input.human_sleep(1.5, stop_event=stop_ev)
@@ -1705,13 +1719,20 @@ class RegManager:
                     await human_input.human_sleep(1.5, stop_event=stop_ev)
                     continue
 
-                # unknown 状态：若密码与用户名均已尝试且无法识别引导页，保守判定是否已完成或转人工
+                # unknown 状态：区分“刚装完 App 黑屏冷启动/过渡页（无文本控件）”与“已渲染出的未知业务页”
                 unknown_streak += 1
                 if pwd_attempts > 0 and uname_submitted and unknown_streak >= 2:
                     row = db.get_reg_task(task_id) or row
                     await self._complete_registration(row)
                     return
-                if unknown_streak >= 5:
+                is_loading_splash = not any(
+                    str(n.get("text") or n.get("desc") or n.get("content_desc") or "").strip()
+                    for n in (nodes or [])
+                )
+                max_unknown = 16 if is_loading_splash else 5
+                if is_loading_splash and unknown_streak < max_unknown:
+                    db.update_reg_task(task_id, step="launch_wait", detail=f"正在等待 TikTok 冷启动加载完成（{unknown_streak}/{max_unknown}）")
+                if unknown_streak >= max_unknown:
                     await self._pause_for_manual(
                         task_id,
                         serial,
@@ -1719,7 +1740,7 @@ class RegManager:
                         step="unknown_screen",
                     )
                     return
-                await human_input.human_sleep(1.5, stop_event=stop_ev)
+                await human_input.human_sleep(1.8 if is_loading_splash else 1.5, stop_event=stop_ev)
 
             await self._pause_for_manual(
                 task_id,

@@ -995,3 +995,41 @@ def test_sm_n950u1_method_chooser_dob_year_picker_and_email_tab(isolated_db, mon
     )
     assert hit == "同意条款"
     assert popup_taps == [(776, 1310)]
+
+    # 4) 冷启动黑屏加载（连续 7 帧无文本节点）不能在 20 秒内误判为 unknown_screen；加载完毕后自动点「同意并继续」与游客年龄页「想获得更多精彩功能？注册」
+    cold_screens = (
+        [[{"class": "android.widget.FrameLayout", "text": "", "desc": ""}]] * 7
+        + [
+            [{"text": "点击【同意并继续】即表示同意我们的服务条款并确认已阅读我们的隐私政策。"}, {"text": "同意并继续", "center": (539, 1223)}],
+            [{"text": "你的出生日期是哪天？"}, {"id": "com.zhiliaoapp.musically:id/mvo", "text": "想获得更多精彩功能？注册", "center": (540, 2027)}],
+            [{"text": "欢迎回来"}, {"id": "com.zhiliaoapp.musically:id/mlh", "text": "还没有账号？注册", "center": (540, 2015)}],
+            [{"text": "完善主页"}, {"text": "粉丝"}, {"desc": "主页菜单", "center": (1006, 131)}],
+        ]
+    )
+    # 简测：验证冷启动等待后不会在 unknown_screen 中断，能够继续推进到 agree 与 mvo
+    cold_idx = {"i": 0}
+    cold_taps = []
+
+    async def fake_cold_dump(serial, timeout=12):
+        cur = cold_idx["i"]
+        if cur < len(cold_screens) - 1:
+            cold_idx["i"] += 1
+        return cold_screens[cur]
+
+    monkeypatch.setattr(adb, "dump_hierarchy", fake_cold_dump)
+    monkeypatch.setattr(human_input, "human_tap", lambda s, x, y, size, bounds=None: asyncio.sleep(0, result=cold_taps.append((x, y))))
+
+    async def run_cold():
+        res = await registrar.reg_manager.start_registration(
+            ["192.168.11.60:5555"],
+            mail_config_id=mc["id"],
+            mode="plus_alias",
+        )
+        tid = res["started"][0]["id"]
+        await asyncio.sleep(0.25)
+        await registrar.reg_manager.stop_task(tid)
+        assert (539, 1223) in cold_taps
+        assert (540, 2027) in cold_taps
+        assert (540, 2015) in cold_taps
+
+    asyncio.run(run_cold())
