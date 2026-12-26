@@ -460,6 +460,28 @@ async def _dump_nodes(serial: str) -> list[dict[str, Any]]:
         return []
 
 
+async def _detect_feed_via_dumpsys(serial: str) -> Optional[str]:
+    """视频流或动态引导页动画会导致 uiautomator 报 could not get idle state，此时通过 dumpsys 判定主信息流/上滑引导."""
+    if ios_hub.is_ios(serial):
+        return None
+    with contextlib.suppress(Exception):
+        res = await adb.shell(serial, "dumpsys activity top", timeout=8)
+        if not isinstance(res, tuple) or len(res) < 2:
+            return None
+        rc, top_out = res
+        if rc != 0 or not top_out:
+            return None
+        idx = top_out.rfind(f"ACTIVITY {TIKTOK_ANDROID_PKG}")
+        if idx < 0:
+            return None
+        block = top_out[idx:]
+        if "SwipeUpGuideStrengthenLayout" in block and "V.E" in block:
+            return "swipe_tutorial"
+        if any(tok in block for tok in ("VideoViewCellRootView", "FragmentTabHost", "app:id/n25", "app:id/n19")):
+            return "main_shell"
+    return None
+
+
 async def _capture_screen(serial: str, task_id: int, tag: str) -> str:
     try:
         raw = await adb.screenshot_bytes(serial, timeout=15)
@@ -1003,48 +1025,60 @@ class RegManager:
             top_y = int(size[1] * 0.64)
             bot_y = int(size[1] * 0.79)
 
-        # 实机验证（TikTok Android SeekBar）：向下滑（top_y -> bot_y）使年份减小进入 199x 成年区间；
-        # 若检测到年份文本反而增大则自动反转方向，无年份文本的兼容版本则退回固定次数滑动。
-        swipe_down = True
-        prev_year = _read_year(nodes)
+        # 实机验证（TikTok Android SeekBar）：
+        # 1) 向下滑（top_y -> bot_y）使年份减小，过快（240ms）可能惯性冲到 1900；接近目标时用慢拖（500ms）防过冲。
+        # 2) 支持双向闭环修正：若已在 1988-2002 区间内则直接点继续（若正在转圈提交则先等待），若低于 1988（如冲到 1900）自动向上回调。
+        cur_year = _read_year(nodes)
+        abr_btn = next((n for n in (nodes or []) if str(n.get("id") or "") == f"{TIKTOK_ANDROID_PKG}:id/abr"), None)
+        if abr_btn and not str(abr_btn.get("text") or "").strip() and cur_year is not None and 1988 <= cur_year <= 2002:
+            await human_input.human_sleep(1.8, stop_event=stop_event)
+            return True
+
+        down_decreases = True
         nodes_after: list[dict[str, Any]] = []
-        max_swipes = 10
+        max_swipes = 24
         untracked_swipes = 0
 
-        for step_i in range(max_swipes):
-            if stop_event is not None and stop_event.is_set():
-                return False
-            sy1, sy2 = (top_y, bot_y) if swipe_down else (bot_y, top_y)
-            await adb.input_swipe(serial, cx, sy1, cx, sy2, duration_ms=240)
-            await human_input.human_sleep(0.35, stop_event=stop_event)
+        if cur_year is None or not (1988 <= cur_year <= 2002):
+            for _ in range(max_swipes):
+                if stop_event is not None and stop_event.is_set():
+                    return False
+                if cur_year is not None and cur_year < 1988:
+                    swipe_down = not down_decreases
+                else:
+                    swipe_down = down_decreases
+                dur_ms = 320 if (cur_year is None or abs(cur_year - 1995) > 25) else 500
+                sy1, sy2 = (top_y, bot_y) if swipe_down else (bot_y, top_y)
+                await adb.input_swipe(serial, cx, sy1, cx, sy2, duration_ms=dur_ms)
+                await human_input.human_sleep(0.35, stop_event=stop_event)
 
-            nodes_after = await _dump_nodes(serial)
-            if match_keywords_in_nodes(nodes_after, CAPTCHA_KEYWORDS):
-                return False
+                nodes_after = await _dump_nodes(serial)
+                if match_keywords_in_nodes(nodes_after, CAPTCHA_KEYWORDS):
+                    return False
 
-            cur_year = _read_year(nodes_after)
-            if cur_year is not None:
-                if 1988 <= cur_year <= 2001:
-                    break
-                if prev_year is not None and step_i <= 2 and cur_year > prev_year:
-                    swipe_down = not swipe_down
-                prev_year = cur_year
-            else:
-                untracked_swipes += 1
-                if untracked_swipes >= 4:
-                    break
+                next_year = _read_year(nodes_after)
+                if next_year is not None:
+                    if cur_year is not None and next_year != cur_year:
+                        down_decreases = (next_year < cur_year) if swipe_down else (next_year > cur_year)
+                    cur_year = next_year
+                    if 1988 <= cur_year <= 2002:
+                        break
+                else:
+                    untracked_swipes += 1
+                    if untracked_swipes >= 4:
+                        break
 
-        month_node = _find_wheel(
-            nodes_after or nodes,
-            [f"id={TIKTOK_ANDROID_PKG}:id/nox", "desc=月份选择器", "desc~=月份"],
-        )
-        if month_node:
-            m_rect = adb._bounds_rect(month_node.get("bounds", ""))
-            if m_rect:
-                mx = (m_rect[0] + m_rect[2]) // 2
-                mpad = max(20, int((m_rect[3] - m_rect[1]) * 0.15))
-                await adb.input_swipe(serial, mx, m_rect[1] + mpad, mx, max(m_rect[1] + mpad + 30, m_rect[3] - mpad), duration_ms=220)
-                await human_input.human_sleep(0.25, stop_event=stop_event)
+            month_node = _find_wheel(
+                nodes_after or nodes,
+                [f"id={TIKTOK_ANDROID_PKG}:id/nox", "desc=月份选择器", "desc~=月份"],
+            )
+            if month_node:
+                m_rect = adb._bounds_rect(month_node.get("bounds", ""))
+                if m_rect:
+                    mx = (m_rect[0] + m_rect[2]) // 2
+                    mpad = max(20, int((m_rect[3] - m_rect[1]) * 0.15))
+                    await adb.input_swipe(serial, mx, m_rect[1] + mpad, mx, max(m_rect[1] + mpad + 30, m_rect[3] - mpad), duration_ms=420)
+                    await human_input.human_sleep(0.25, stop_event=stop_event)
 
         return await _tap_or_fallback(
             serial,
@@ -1121,6 +1155,11 @@ class RegManager:
                 nodes = await _dump_nodes(serial)
                 stage_info = detect_screen_stage(nodes)
                 stage = stage_info.get("stage", "unknown")
+                if stage == "unknown" and not nodes:
+                    fallback_stage = await _detect_feed_via_dumpsys(serial)
+                    if fallback_stage:
+                        stage = fallback_stage
+                        stage_info = {"stage": fallback_stage, "via": "dumpsys"}
                 reg_progressed = progressed_before or email_submitted or otp_done or (pwd_attempts > 0) or (uname_attempts > 0)
 
                 # 任何时刻命中 CAPTCHA / 安全验证：严格立即暂停，禁止任何点击
@@ -1400,7 +1439,7 @@ class RegManager:
                         continue
                     db.update_reg_task(task_id, step="dob_picker", detail=f"设置成年出生日期 ({row.get('birthday', '')}) 并继续")
                     await self._step_dob(serial, nodes, size, stop_event=stop_ev)
-                    await human_input.human_sleep(1.5, stop_event=stop_ev)
+                    await human_input.human_sleep(2.8, stop_event=stop_ev)
                     continue
 
                 if stage == "email_entry":

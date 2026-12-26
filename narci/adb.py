@@ -868,9 +868,11 @@ async def tap_text(serial: str, text: str, timeout: float = 25) -> tuple[int, in
 
 async def find_text(serial: str, text: str, timeout: float = 25) -> Optional[tuple[int, int]]:
     """查找包含指定文本的控件中心坐标（先精确匹配 text/content-desc，再模糊包含）。"""
-    await _run_ok(["shell", "uiautomator", "dump", "/data/local/tmp/narci_uidump.xml"],
+    await _run_ok(["shell", f"rm -f {_UIDUMP_REMOTE} && uiautomator dump {_UIDUMP_REMOTE}"],
                   device=serial, timeout=timeout)
-    rc, xml_text = await shell(serial, "cat /data/local/tmp/narci_uidump.xml", timeout=15)
+    rc, xml_text = await shell(serial, f"cat {_UIDUMP_REMOTE} 2>/dev/null", timeout=15)
+    if rc != 0 or not xml_text.strip():
+        return None
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
@@ -928,8 +930,11 @@ async def _dump_xml(serial: str, timeout: float = 25) -> Optional[ET.Element]:
     elif ios_hub.is_ios(serial):
         xml_text = await _call_ios(ios_hub.dump_hierarchy_xml(serial))
     else:
-        await _run_ok(["shell", "uiautomator", "dump", _UIDUMP_REMOTE], device=serial, timeout=timeout)
-        _rc, xml_text = await shell(serial, f"cat {_UIDUMP_REMOTE}", timeout=15)
+        await _run_ok(["shell", f"rm -f {_UIDUMP_REMOTE} && uiautomator dump {_UIDUMP_REMOTE}"],
+                      device=serial, timeout=timeout)
+        rc_cat, xml_text = await shell(serial, f"cat {_UIDUMP_REMOTE} 2>/dev/null", timeout=15)
+        if rc_cat != 0 or not xml_text.strip():
+            return None
     try:
         return ET.fromstring(xml_text)
     except ET.ParseError:

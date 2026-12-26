@@ -1033,3 +1033,58 @@ def test_sm_n950u1_method_chooser_dob_year_picker_and_email_tab(isolated_db, mon
         assert (540, 2015) in cold_taps
 
     asyncio.run(run_cold())
+
+    # 5) 出生年份若意外冲到 1900（<1988），必须反向向上回调至 1988-2002 再点继续；若已在目标区间则不再重复滑动
+    overshoot_years = ["1900年9月26日", "1945年9月26日", "1995年9月26日"]
+    ov_idx = {"i": 0}
+    ov_actions = []
+
+    def _ov_nodes():
+        return [
+            {"text": "你的生日是哪天？"},
+            {"id": "com.zhiliaoapp.musically:id/k5o", "class": "android.widget.EditText", "text": overshoot_years[ov_idx["i"]]},
+            {"id": "com.zhiliaoapp.musically:id/year_picker", "class": "android.widget.SeekBar", "desc": "年份选择器", "bounds": "[173,1334][383,1691]", "center": (278, 1512)},
+            {"id": "com.zhiliaoapp.musically:id/abr", "class": "android.widget.Button", "text": "继续", "bounds": "[84,1754][996,1870]", "center": (540, 1812)},
+        ]
+
+    async def fake_ov_swipe(s, x1, y1, x2, y2, duration_ms=280):
+        ov_actions.append(("swipe", x1, y1, y2, duration_ms))
+        if 173 <= x1 <= 383 and y2 < y1 and ov_idx["i"] < len(overshoot_years) - 1:
+            ov_idx["i"] += 1
+
+    monkeypatch.setattr(adb, "dump_hierarchy", lambda s, timeout=12: asyncio.sleep(0, result=_ov_nodes()))
+    monkeypatch.setattr(adb, "input_swipe", fake_ov_swipe)
+    monkeypatch.setattr(human_input, "human_tap", lambda s, x, y, size, bounds=None: asyncio.sleep(0, result=ov_actions.append(("tap", x, y))))
+
+    ok_ov = asyncio.run(registrar.reg_manager._step_dob("192.168.11.60:5555", _ov_nodes(), (1080, 2094)))
+    assert ok_ov is True
+    up_swipes = [a for a in ov_actions if a[0] == "swipe"]
+    assert len(up_swipes) == 2
+    assert all(s[3] < s[2] for s in up_swipes)  # y2 < y1 反向向上回调
+    assert ("tap", 540, 1812) in ov_actions
+
+    # 已在 1995 年时不应再滑动
+    ov_actions.clear()
+    ok_stay = asyncio.run(registrar.reg_manager._step_dob("192.168.11.60:5555", _ov_nodes(), (1080, 2094)))
+    assert ok_stay is True
+    assert not any(a[0] == "swipe" for a in ov_actions)
+    assert ("tap", 540, 1812) in ov_actions
+
+    # 6) 当 uiautomator 因视频播放/动画无法 idle 返回空树（且不再读到旧 XML 缓存）时，通过 dumpsys 识别主信息流并切向个人主页
+    async def fake_run_ok_feed(args, device=None, timeout=25):
+        return b""
+
+    async def fake_shell_feed(serial, cmd, timeout=20):
+        if "cat " in cmd:
+            return 1, ""
+        if "dumpsys activity top" in cmd:
+            return 0, (
+                "ACTIVITY com.zhiliaoapp.musically/com.ss.android.ugc.aweme.splash.SplashActivity\n"
+                "  com.ss.android.ugc.aweme.ug.guide.SwipeUpGuideStrengthenLayout{1 V.E...... 0,0-1080,2094 #7f0b7697 app:id/vuz}\n"
+            )
+        return 0, ""
+
+    monkeypatch.setattr(adb, "_run_ok", fake_run_ok_feed)
+    monkeypatch.setattr(adb, "shell", fake_shell_feed)
+    assert asyncio.run(adb._dump_xml("192.168.11.60:5555")) is None
+    assert asyncio.run(registrar._detect_feed_via_dumpsys("192.168.11.60:5555")) == "swipe_tutorial"
