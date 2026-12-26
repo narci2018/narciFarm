@@ -21,10 +21,13 @@ def isolated_repo(tmp_path, monkeypatch):
     db._conn = None
     db.connect(tmp_path / "hub_test.db")
     repo = tmp_path / "apk_repo"
+    bundled = tmp_path / "bundled_apks"
     uploads = tmp_path / "uploads"
     repo.mkdir(parents=True, exist_ok=True)
+    bundled.mkdir(parents=True, exist_ok=True)
     uploads.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "APK_REPO_DIR", repo)
+    monkeypatch.setattr(config, "BUNDLED_APKS_DIR", bundled)
     monkeypatch.setattr(nm, "UPLOADS_DIR", uploads)
     yield repo
     if db._conn:
@@ -230,3 +233,25 @@ def test_app_hub_api_end_to_end(isolated_repo, monkeypatch, tmp_path):
         # 6) 删除条目
         r_del = tc.delete(f"/api/apk_repo/{xapk_id}", headers=headers)
         assert r_del.status_code == 200
+
+        # 7) 内置离线包自动发现、允许一键安装、且不可被 DELETE 误删
+        bundled_dir = config.BUNDLED_APKS_DIR
+        b_apk = bundled_dir / "TikTok_44.3.1_arm64.apk"
+        b_apk.write_bytes(_make_apk_bytes("com.zhiliaoapp.musically"))
+        (bundled_dir / "TikTok_44.3.1_arm64.apk.json").write_text(
+            json.dumps({
+                "name": "TikTok (离线内置版)",
+                "package": "com.zhiliaoapp.musically",
+                "version": "44.3.1",
+            }),
+            encoding="utf-8",
+        )
+        r_list2 = tc.get("/api/apk_repo", headers=headers)
+        assert r_list2.status_code == 200
+        bundled_item = next(it for it in r_list2.json()["items"] if it.get("bundled"))
+        assert bundled_item["id"] == "bundled:TikTok_44.3.1_arm64.apk"
+        assert bundled_item["package"] == "com.zhiliaoapp.musically"
+        r_bi_b = tc.post(f"/api/apk_repo/{bundled_item['id']}/install", headers=headers, json={"serials": ["192.168.11.60:5555"]})
+        assert r_bi_b.status_code == 200
+        assert r_bi_b.json()["installed"] == 1
+        assert tc.delete(f"/api/apk_repo/{bundled_item['id']}", headers=headers).status_code == 400

@@ -91,11 +91,25 @@
   function renderPresets() {
     const host = $('hub-preset-grid');
     if (!host) return;
-    if (!_presets.length) {
-      host.innerHTML = '<div class="hint">暂无预置软件源</div>';
-      return;
-    }
-    host.innerHTML = _presets.map((p) => {
+    const bundledCards = _items.filter((it) => it.bundled).map((it) => `
+      <div class="hub-preset-card" data-bundled="${safeEsc(it.id)}">
+        <div class="hub-preset-top">
+          <div>
+            <div class="hub-preset-title">${safeEsc(it.name || it.filename)}${it.version ? ` v${safeEsc(it.version)}` : ''}</div>
+            <div class="hub-preset-pkg mono">${safeEsc(it.package || it.filename)}</div>
+          </div>
+          <div class="hub-preset-badges">
+            <span class="hub-badge ok">内置离线包</span>
+            <span class="hub-badge mono">${fmtSize(it.size_bytes)}</span>
+          </div>
+        </div>
+        <div class="hub-preset-desc">${safeEsc(it.summary || '已随软件打包内置，无需联网或登录任何账号，勾选设备即可直接安装。')}</div>
+        <div class="hub-row-actions">
+          <button type="button" class="btn small primary" data-bundled-install="${safeEsc(it.id)}">安装到选中设备</button>
+        </div>
+      </div>
+    `);
+    const presetCards = _presets.map((p) => {
       const cached = findCachedPreset(p.id);
       const cacheBadge = cached
         ? `<span class="hub-badge ok mono">已缓存 ${safeEsc(cached.version || cached.format.toUpperCase())}</span>`
@@ -117,8 +131,16 @@
           </div>
         </div>
       `;
-    }).join('');
+    });
+    if (!bundledCards.length && !presetCards.length) {
+      host.innerHTML = '<div class="hint">暂无预置软件源</div>';
+      return;
+    }
+    host.innerHTML = bundledCards.concat(presetCards).join('');
 
+    host.querySelectorAll('[data-bundled-install]').forEach((btn) => {
+      btn.onclick = () => installRepoItem(btn.dataset.bundledInstall);
+    });
     host.querySelectorAll('[data-hub-dl-preset]').forEach((btn) => {
       btn.onclick = () => handlePresetDownload(btn.dataset.hubDlPreset, false, btn);
     });
@@ -141,6 +163,9 @@
       const fmt = String(it.format || 'apk').toUpperCase();
       const splitInfo = Number(it.split_count || 1) > 1 ? ` · ${it.split_count} splits` : '';
       const ver = it.version ? ` v${safeEsc(it.version)}` : '';
+      const delBtn = it.bundled
+        ? '<span class="hub-badge ok">内置</span>'
+        : `<button type="button" class="btn small danger" data-repo-del="${safeEsc(it.id)}">删</button>`;
       return `
         <tr>
           <td>
@@ -153,7 +178,7 @@
           <td class="mono" style="font-size:11px">${safeEsc(it.source || '-')} · ${fmtTs(it.created_at)}</td>
           <td class="hub-row-actions">
             <button type="button" class="btn small primary" data-repo-install="${safeEsc(it.id)}">安装到选中设备</button>
-            <button type="button" class="btn small danger" data-repo-del="${safeEsc(it.id)}">删</button>
+            ${delBtn}
           </td>
         </tr>
       `;

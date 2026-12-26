@@ -28,6 +28,10 @@
       {
         "from": "../build_stage/backend/narci-backend.exe",
         "to": "backend/narci-backend.exe"
+      },
+      {
+        "from": "../build_stage/apks",
+        "to": "apks"
       }
     ],
     "win": {

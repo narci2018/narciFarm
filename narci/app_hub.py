@@ -125,8 +125,62 @@ def _write_manifest_unlocked(items: list[dict[str, Any]]) -> None:
     tmp.replace(mp)
 
 
+def bundled_apks_dir() -> Optional[Path]:
+    raw = getattr(config, "BUNDLED_APKS_DIR", None)
+    if not raw:
+        return None
+    d = Path(raw)
+    return d if d.is_dir() else None
+
+
+def list_bundled_items() -> list[dict[str, Any]]:
+    bd = bundled_apks_dir()
+    if not bd:
+        return []
+    out: list[dict[str, Any]] = []
+    for p in sorted(bd.iterdir()):
+        if not p.is_file() or p.suffix.lower() not in _SUPPORTED_EXTS:
+            continue
+        sidecar: dict[str, Any] = {}
+        sc_path = Path(f"{p}.json")
+        if sc_path.is_file():
+            with contextlib.suppress(Exception):
+                raw = json.loads(sc_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    sidecar = raw
+        ext = p.suffix.lower().lstrip(".")
+        split_cnt = 1
+        with contextlib.suppress(Exception):
+            meta = inspect_package_file(p)
+            ext = meta.get("format") or ext
+            split_cnt = int(meta.get("split_count") or 1)
+            if not sidecar.get("package") and meta.get("package"):
+                sidecar["package"] = meta["package"]
+            if not sidecar.get("version") and meta.get("version"):
+                sidecar["version"] = meta["version"]
+            if not sidecar.get("name") and meta.get("name"):
+                sidecar["name"] = meta["name"]
+        out.append({
+            "id": f"bundled:{p.name}",
+            "name": str(sidecar.get("name") or p.stem),
+            "package": str(sidecar.get("package") or ""),
+            "version": str(sidecar.get("version") or ""),
+            "summary": str(sidecar.get("summary") or "随软件内置的离线安装包，无需网络或登录商店即可直接安装到选中设备。"),
+            "format": ext,
+            "split_count": split_cnt,
+            "filename": p.name,
+            "size_bytes": int(p.stat().st_size),
+            "source": "内置离线包",
+            "preset_id": str(sidecar.get("preset_id") or ""),
+            "bundled": True,
+            "created_at": float(p.stat().st_mtime),
+        })
+    return out
+
+
 def list_repo_items() -> list[dict[str, Any]]:
     rd = repo_dir()
+    bundled = list_bundled_items()
     with _MANIFEST_LOCK:
         items = _read_manifest_unlocked()
         cleaned: list[dict[str, Any]] = []
@@ -141,7 +195,8 @@ def list_repo_items() -> list[dict[str, Any]]:
             cleaned.append(it)
         if changed:
             _write_manifest_unlocked(cleaned)
-        return sorted(cleaned, key=lambda x: float(x.get("created_at") or 0), reverse=True)
+        user_items = sorted(cleaned, key=lambda x: float(x.get("created_at") or 0), reverse=True)
+        return bundled + user_items
 
 
 def get_repo_item(item_id: str) -> Optional[dict[str, Any]]:
@@ -151,7 +206,17 @@ def get_repo_item(item_id: str) -> Optional[dict[str, Any]]:
     return None
 
 
+def _resolve_item_file(item: dict[str, Any]) -> Path:
+    if item.get("bundled"):
+        bd = bundled_apks_dir()
+        if bd:
+            return bd / str(item["filename"])
+    return repo_dir() / str(item["filename"])
+
+
 def delete_repo_item(item_id: str) -> bool:
+    if str(item_id).startswith("bundled:"):
+        return False
     rd = repo_dir()
     with _MANIFEST_LOCK:
         items = _read_manifest_unlocked()
@@ -654,7 +719,7 @@ async def batch_install_repo_item(
     item = get_repo_item(item_id)
     if not item:
         raise ValueError(f"软件库中不存在条目: {item_id}")
-    pkg_file = repo_dir() / item["filename"]
+    pkg_file = _resolve_item_file(item)
     if not pkg_file.is_file():
         raise ValueError(f"安装包文件已丢失: {item['filename']}")
 

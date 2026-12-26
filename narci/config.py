@@ -36,6 +36,24 @@ DB_PATH = DATA_DIR / "narci.db"
 
 STATIC_DIR = BASE_DIR / "static"
 ASSETS_DIR = BASE_DIR / "assets"
+
+
+def _find_bundled_apks_dir() -> Path:
+    env = os.environ.get("NARCI_BUNDLED_APKS_DIR", "").strip()
+    if env:
+        return Path(env)
+    candidates = [
+        ASSETS_DIR / "apks",
+        Path(sys.executable).resolve().parent.parent / "apks",
+        Path(__file__).resolve().parent.parent / "build_stage" / "apks",
+    ]
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return ASSETS_DIR / "apks"
+
+
+BUNDLED_APKS_DIR = _find_bundled_apks_dir()
 # 内置发布场景模板（只读资源，随包分发；用户可在 DATA_DIR/publish_templates 覆盖/扩充）
 PUBLISH_TEMPLATES_DIR = ASSETS_DIR / "publish_templates"
 SERVER_JAR = Path(os.environ.get("NARCI_SERVER_JAR", ASSETS_DIR / "scrcpy-server.jar"))

@@ -4000,6 +4000,8 @@ async def api_apk_repo_install(item_id: str, body: dict = None, _=Depends(_auth.
 
 @app.delete("/api/apk_repo/{item_id}")
 async def api_apk_repo_delete(item_id: str, _=Depends(_auth.require_user)):
+    if str(item_id).startswith("bundled:"):
+        raise HTTPException(400, "内置离线安装包不可删除")
     if not app_hub.delete_repo_item(item_id):
         raise HTTPException(404, "软件库条目不存在")
     return {"ok": True}
